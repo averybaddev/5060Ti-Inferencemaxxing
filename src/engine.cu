@@ -215,7 +215,7 @@ struct Engine {
   static std::string key(uint32_t type, uint32_t K, int mode) { return std::string(ty(type)) + std::to_string(K) + "_" + std::to_string(mode); }
   void reg(const std::string& n, const void* f, uint32_t threads, size_t smem = 0) {
     Kern k{}; k.f = f; k.block = dim3(threads); k.smem = smem;
-    if (smem > 48 * 1024) CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    if (smem) CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));  // static + dynamic may pass 48 KB
     P[n] = k;
   }
   void pipelines() {
@@ -251,20 +251,25 @@ struct Engine {
 
   // ---- Prefill: the prompt in micro-batches of up to UB tokens, tensor-core GEMMs ----
   static constexpr uint32_t UB = 512, VMAX = 64, LOGROWS = 64;  // VMAX: attention rows per launch (partials buffer)
-  uint8_t* pf = nullptr; uint64_t PX, PQ8, PD8, PS16, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
+  uint8_t* pf = nullptr; uint64_t PX, PQ8, PD8, PS16, PS32, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
   static constexpr size_t GSMEM = (size_t)(GBM + GBN) * GRS + (GBM * 8 + GBN * 8) * 4;
   void pf_init() {
     if (pf) return;
     uint32_t Kmax = std::max({D, F, NH * HD});
     size_t n = 0; std::vector<size_t> o; auto sz = [&](size_t b) { o.push_back(n); n += (b + 255) / 256 * 256; };
     sz((size_t)UB * D * 4); sz((size_t)UB * Kmax); sz((size_t)UB * Kmax / 32 * 4); sz((size_t)UB * Kmax / 16 * 4); sz((size_t)UB * NH * HD * 4);
-    sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NH * HD * 4); sz((size_t)UB * F * 4); sz((size_t)UB * F * 4); sz((size_t)LOGROWS * NV * 4);
+    sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NH * HD * 4); sz((size_t)UB * F * 4); sz((size_t)UB * F * 4); sz((size_t)LOGROWS * NV * 4); sz((size_t)UB * Kmax / 32 * 4);
     CK(cudaMalloc(&pf, n)); uint64_t b = (uint64_t)pf;
-    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10];
+    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11];
     CK(cudaHostAlloc(&pfl, (size_t)LOGROWS * NV * 4, 0));
     auto gp = [&](const Mat& m) {
       for (int add = 0; add < 2; add++) {
         std::string k = gk(m, add); if (P.count(k)) continue;
+        if (m.type == GGML_Q4_K && !getenv("OURS_GEMM1")) {
+          if (gbn == 128) reg(k, add ? (const void*)k_gemm_q4k<true, 128, 1> : (const void*)k_gemm_q4k<false, 128, 1>, 256, 2 * q4stage<128>());
+          else reg(k, add ? (const void*)k_gemm_q4k<true, 64, 2> : (const void*)k_gemm_q4k<false, 64, 2>, 256, 2 * q4stage<64>());
+          continue;
+        }
         const void* f = m.type == GGML_Q6_K ? (add ? (const void*)k_gemm<GGML_Q6_K, true> : (const void*)k_gemm<GGML_Q6_K, false>)
                                             : (add ? (const void*)k_gemm<GGML_Q4_K, true> : (const void*)k_gemm<GGML_Q4_K, false>);
         reg(k, f, 256, GSMEM);
@@ -276,12 +281,14 @@ struct Engine {
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + (add ? "a" : "w"); }
   void quant_rows(uint64_t in, uint64_t normw, uint32_t K, uint32_t T, uint64_t mul = 0) {  // -> PQ8 / PD8 / PS16
-    PC p{}; p.a[0] = PQ8; p.a[1] = PD8; p.a[2] = PS16; p.a[4] = in; p.a[5] = normw; p.a[6] = mul; p.u0 = K; p.u1 = T; p.f0 = eps; dispatch("quant_rows", T, p);
+    PC p{}; p.a[0] = PQ8; p.a[1] = PD8; p.a[2] = PS16; p.a[3] = PS32; p.a[4] = in; p.a[5] = normw; p.a[6] = mul; p.u0 = K; p.u1 = T; p.f0 = eps; dispatch("quant_rows", T, p);
   }
+  uint32_t gbn = getenv("OURS_GBN") ? atoi(getenv("OURS_GBN")) : 128;  // Q4_K GEMM tokens per block (64 or 128)
   void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo) {
-    PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = PS16; p.a[6] = out;
+    PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = m.type == GGML_Q4_K && !getenv("OURS_GEMM1") ? PS32 : PS16; p.a[6] = out;
     p.u0 = m.rows; p.u1 = T; p.u2 = ldo; p.u3 = m.K;
-    dispatch(gk(m, add), (T + GBN - 1) / GBN, p, (m.rows + GBM - 1) / GBM);
+    uint32_t bn = m.type == GGML_Q4_K && !getenv("OURS_GEMM1") ? gbn : GBN;
+    dispatch(gk(m, add), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM);
   }
   void set_state(uint32_t word, const uint32_t* w, uint32_t n) {  // GPU state words (and the host mirror)
     memcpy(state + word, w, n * 4); CK(cudaMemcpyAsync(dstate + word, state + word, n * 4, cudaMemcpyHostToDevice, stream));
