@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include "kernels.cuh"
+#include "kern_table.cuh"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "%s failed: %s (line %d)\n", #x, cudaGetErrorString(e_), __LINE__); exit(1); } } while (0)
 static void die(const char* m) { fprintf(stderr, "%s\n", m); exit(1); }
@@ -69,32 +70,7 @@ struct Gguf {
 };
 
 // ---- Kernel table: name -> function, block size, dynamic shared memory, max useful blocks ----
-struct Kern { const void* f; dim3 block; size_t smem = 0; uint32_t rpw = 1, wpb = 1; };  // matvec: rows per warp, warps per block
 static int nsm = 0;
-
-template <int TY, int MODE> static Kern mv_kern(uint32_t K, uint32_t W) {
-  Kern k{}; k.block = dim3(32 * W); k.wpb = W;
-  switch (K * 32 + W) {
-#define KCASE(KK) case KK * 32 + 4: k.f = (const void*)k_mv<TY, MODE, KK, 4>; break; case KK * 32 + 8: k.f = (const void*)k_mv<TY, MODE, KK, 8>; break; \
-                  case KK * 32 + 16: k.f = (const void*)k_mv<TY, MODE, KK, 16>; break;
-    KCASE(1024) KCASE(2048) KCASE(2560) KCASE(3072) KCASE(4096) KCASE(8192) KCASE(9216) KCASE(9728) KCASE(12288)
-#undef KCASE
-    default: die(("no matvec kernel for K = " + std::to_string(K) + ", " + std::to_string(W) + " warps (add it to KCASE)").c_str());
-  }
-  k.rpw = mv_rows(TY, K, MODE == 2 ? 2 : 1);
-  return k;
-}
-
-template <int TY, int MODE> static Kern mvb_kern(uint32_t K) {  // batched (verify) matvec: one row per warp, 8 warps
-  Kern k{}; k.block = dim3(256); k.wpb = 8; k.rpw = 1;
-  switch (K) {
-#define KCASE(KK) case KK: k.f = (const void*)k_mvb<TY, MODE, KK, 8>; break;
-    KCASE(1024) KCASE(2048) KCASE(2560) KCASE(3072) KCASE(4096) KCASE(8192) KCASE(9216) KCASE(9728) KCASE(12288)
-#undef KCASE
-    default: die(("no batched matvec kernel for K = " + std::to_string(K)).c_str());
-  }
-  return k;
-}
 
 // ---- Model on the GPU ----
 struct Mat { uint32_t type, rows, K; uint64_t a0, a1, a2; };
@@ -138,6 +114,28 @@ struct Engine {
           memcpy(q + u * 48, s + 64 * n + l0, 16); memcpy(q + u * 48 + 16, s + 64 * n + 32 + l0, 16); memcpy(q + u * 48 + 32, s + 128 + 32 * n + l0, 16);
         }
         memcpy(hostp(m.a1) + b * 16, s + 192, 16); memcpy(hostp(m.a2) + b * 2, s + 208, 2);
+      }
+    } else if (t.type == GGML_Q3_K) {  // block: hmask[32], qs[64], scales[12], d -> 2 units (hmask, qs half 0, qs half 1) + header
+      m.a0 = place(nb * 96); m.a1 = place(nb * 16);
+      if (writing()) for (size_t b = 0; b < nb; b++) {
+        const uint8_t* s = src + b * 110; uint8_t* q = hostp(m.a0) + b * 96; uint8_t* h = hostp(m.a1) + b * 16;
+        for (int u = 0; u < 2; u++) { memcpy(q + u * 48, s + 16 * u, 16); memcpy(q + u * 48 + 16, s + 32 + 16 * u, 16); memcpy(q + u * 48 + 32, s + 64 + 16 * u, 16); }
+        memcpy(h, s + 108, 2); h[2] = h[3] = 0; memcpy(h + 4, s + 96, 12);
+      }
+    } else if (t.type == GGML_Q1_0 || t.type == GGML_Q2_0) {  // block: d, then 16 B of bits (128 x 1 bit or 64 x 2 bits)
+      const bool one = t.type == GGML_Q1_0; const size_t nbl = (size_t)rows * (K / (one ? 128 : 64));
+      m.a0 = place(nbl * 16); m.a1 = place(nbl * 2);
+      if (writing()) for (size_t b = 0; b < nbl; b++) {
+        const uint8_t* s = src + b * 18; uint8_t* q = hostp(m.a0) + b * 16;
+        memcpy(hostp(m.a1) + b * 2, s, 2);
+        if (one) for (int w = 0; w < 4; w++) for (int i = 0; i < 4; i++) {  // byte i, bit k <- position 4k + i of the word's 32 (was bit p)
+          uint8_t v = 0; for (int k = 0; k < 8; k++) { int pp = 4 * k + i; v |= ((s[2 + 4 * w + pp / 8] >> (pp % 8)) & 1) << k; }
+          q[4 * w + i] = v;
+        }
+        else for (int w = 0; w < 4; w++) for (int i = 0; i < 4; i++) {  // byte i, pair k <- position 4k + i (was byte k, pair i)
+          uint8_t v = 0; for (int k = 0; k < 4; k++) v |= ((s[2 + 4 * w + k] >> (2 * i)) & 3) << (2 * k);
+          q[4 * w + i] = v;
+        }
       }
     } else die(("unsupported type for " + n).c_str());
     return m;
@@ -223,7 +221,7 @@ struct Engine {
     fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u%s)\n", total / 1048576.0, 2.0 * NL * kvbytes() / 1048576.0, maxctx, kv8 ? ", int8" : "");
   }
 
-  static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : "q4k"; }
+  static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   static std::string key(uint32_t type, uint32_t K, int mode) { return std::string(ty(type)) + std::to_string(K) + "_" + std::to_string(mode); }
   void reg(const std::string& n, const void* f, uint32_t threads, size_t smem = 0) {
     Kern k{}; k.f = f; k.block = dim3(threads); k.smem = smem;
@@ -236,15 +234,12 @@ struct Engine {
       // warps per block (OURS_MVW="q4k9728_1=4,..." overrides, for tuning)
       uint32_t W = 8; const char* o = getenv("OURS_MVW"); size_t at;
       if (o && (at = std::string(o).find(k + "=")) != std::string::npos) W = atoi(o + at + k.size() + 1);
-      if (m.type == GGML_Q4_K) P[k] = mode == 0 ? mv_kern<GGML_Q4_K, 0>(m.K, W) : mode == 1 ? mv_kern<GGML_Q4_K, 1>(m.K, W) : mv_kern<GGML_Q4_K, 2>(m.K, W);
-      else if (m.type == GGML_Q6_K) P[k] = mode == 0 ? mv_kern<GGML_Q6_K, 0>(m.K, W) : mode == 1 ? mv_kern<GGML_Q6_K, 1>(m.K, W) : mv_kern<GGML_Q6_K, 2>(m.K, W);
-      else die("unsupported matrix type");
-      if (m.type == GGML_Q4_K) P["b" + k] = mode == 0 ? mvb_kern<GGML_Q4_K, 0>(m.K) : mode == 1 ? mvb_kern<GGML_Q4_K, 1>(m.K) : mvb_kern<GGML_Q4_K, 2>(m.K);
-      else P["b" + k] = mode == 0 ? mvb_kern<GGML_Q6_K, 0>(m.K) : mode == 1 ? mvb_kern<GGML_Q6_K, 1>(m.K) : mvb_kern<GGML_Q6_K, 2>(m.K);
+      P[k] = mv_table(m.type, mode, m.K, W); P["b" + k] = mvb_table(m.type, mode, m.K);
     };
     for (auto& y : L) { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); use(y.gate, 2); use(y.down, 1); }
     use(head, 0);
-    reg("embed", embd.type == GGML_Q6_K ? (const void*)k_embed<GGML_Q6_K> : (const void*)k_embed<GGML_Q4_K>, 256);
+    reg("embed", embd.type == GGML_Q6_K ? (const void*)k_embed<GGML_Q6_K> : embd.type == GGML_Q3_K ? (const void*)k_embed<GGML_Q3_K> : embd.type == GGML_Q1_0 ? (const void*)k_embed<GGML_Q1_0>
+                 : embd.type == GGML_Q2_0 ? (const void*)k_embed<GGML_Q2_0> : (const void*)k_embed<GGML_Q4_K>, 256);
     reg("qk_rope", kv8 ? (const void*)k_qk_rope<128, 128, 128, true> : (const void*)k_qk_rope<128, 128, 128, false>, 128);
     uint32_t G = NH / NKV, mc = std::max(maxctx / SPLITS, MINCH);
     const void* as = nullptr;
@@ -294,8 +289,9 @@ struct Engine {
           else reg(k, add ? (const void*)k_gemm_q6k<true, 64, 2> : (const void*)k_gemm_q6k<false, 64, 2>, 256, 2 * q6stage<64>());
           continue;
         }
-        const void* f = m.type == GGML_Q6_K ? (add ? (const void*)k_gemm<GGML_Q6_K, true> : (const void*)k_gemm<GGML_Q6_K, false>)
-                                            : (add ? (const void*)k_gemm<GGML_Q4_K, true> : (const void*)k_gemm<GGML_Q4_K, false>);
+#define G1(T) m.type == T ? (add ? (const void*)k_gemm<T, true> : (const void*)k_gemm<T, false>)
+        const void* f = G1(GGML_Q6_K) : G1(GGML_Q3_K) : G1(GGML_Q1_0) : G1(GGML_Q2_0) : G1(GGML_Q4_K) : nullptr;  // v1: unpacked int8 + per-16 scales
+#undef G1
         reg(k, f, 256, GSMEM);
       }
     };
@@ -321,11 +317,15 @@ struct Engine {
   // split: K is cut in `split` parts (v2 kernels, add only); the parts beyond the first go to PG for the next quant_rows
   // in = 0: the input is PQ8 / PD8 / PS32 (k_quant_rows); else a glu() output (x8 [UB][K], xd, x32 after it)
   void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo, uint32_t split = 1, uint64_t in = 0) {
+    if (!P.count(gk(m, add))) {  // shortcut: formats without a prefill GEMM use batched matvecs (8 tokens per weight pass); slow
+      if (in || ldo != m.rows) die("gemm fallback: unsupported input / output layout");
+      mvb(m, add ? 1 : 0, T, out); return;
+    }
     PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = m.type == GGML_Q4_K && !getenv("OURS_GEMM1") ? PS32 : PS16; p.a[6] = out;
     if (in) { p.a[3] = in; p.a[4] = in + (uint64_t)UB * m.K; p.a[5] = p.a[4] + (uint64_t)UB * m.K / 8; }
     p.u0 = m.rows; p.u1 = T; p.u2 = ldo; p.u3 = m.K;
     const bool v2 = !getenv("OURS_GEMM1"), small = v2 && T <= 32 && P.count(gk(m, add) + "_32");
-    uint32_t bn = small ? 32 : v2 ? gbn : GBN;
+    uint32_t bn = small ? 32 : v2 && (m.type == GGML_Q4_K || m.type == GGML_Q6_K) ? gbn : GBN;
     if (split > 1 && (getenv("OURS_GEMM1") || !add || (m.type != GGML_Q4_K && m.type != GGML_Q6_K) || (uint64_t)(split - 1) * T * ldo > (uint64_t)UB * F)) split = 1;
     p.a[8] = PG; pend = split - 1;
     dispatch(gk(m, add) + (small ? "_32" : ""), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM, split);

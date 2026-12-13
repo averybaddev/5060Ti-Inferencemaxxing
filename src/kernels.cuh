@@ -19,6 +19,10 @@ __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_
 __device__ __forceinline__ uint32_t wd(const uint4& v, int k) { return k == 0 ? v.x : k == 1 ? v.y : k == 2 ? v.z : v.w; }
 __device__ __forceinline__ uint32_t bt(const uint4& v, int k) { return (wd(v, k >> 2) >> (8 * (k & 3))) & 0xFF; }
 __device__ __forceinline__ int i4(const int4& v, int k) { return k == 0 ? v.x : k == 1 ? v.y : k == 2 ? v.z : v.w; }
+__device__ __forceinline__ int q3scale(const uint4& h, int s) {  // GGUF Q3_K 6-bit scale s (header bytes 4..15), minus 32
+  const int lo = (bt(h, 4 + (s & 7)) >> (4 * (s >> 3))) & 0xF, hi = (bt(h, 12 + (s & 3)) >> (2 * (s >> 2))) & 3;
+  return (lo | (hi << 4)) - 32;
+}
 
 // Q4_K 6-bit scale and min j of the 12 packed bytes at header bytes 4..15 (ggml get_scale_min_k4)
 __device__ __forceinline__ void scale_min_r(const uint4& h, int j, int& d, int& m) {
@@ -42,7 +46,20 @@ __global__ void __launch_bounds__(256) k_embed(PC pc) {
   const uint8_t* Q = ptr<uint8_t>(pc.a[0]); const uint8_t* S = ptr<uint8_t>(pc.a[1]);
   for (uint32_t e = threadIdx.x; e < D; e += 256) {
     uint32_t b = e >> 8, yy = e & 255; size_t blk = (size_t)row * (D / 256) + b;
-    if (TY == GGML_Q6_K) {
+    if constexpr (TY == GGML_Q3_K) {
+      const uint32_t n = yy >> 7, j = (yy >> 5) & 3, l = yy & 31, u = l >> 4, t = l & 15;
+      const uint8_t* q = Q + (blk * 2 + u) * 48; const uint4 h = ptr<const uint4>(pc.a[1])[blk];
+      const int q3 = ((q[16 + 16 * n + t] >> (2 * j)) & 3) | (((q[t] >> (4 * n + j)) & 1) << 2);
+      X[e] = h2f(h.x & 0xFFFF) * q3scale(h, 8 * n + 2 * j + u) * (q3 - 4);
+    } else if constexpr (TY == GGML_Q1_0) {
+      const size_t bl = (size_t)row * (D / 128) + e / 128; const uint32_t p = e & 127;
+      const uint32_t r = p & 31, bit = (ptr<const uint32_t>(pc.a[0])[bl * 4 + p / 32] >> (8 * (r % 4) + r / 4)) & 1;  // byte i, bit k = position 4k + i
+      X[e] = h2f(ptr<const uint16_t>(pc.a[1])[bl]) * (bit ? 1.f : -1.f);
+    } else if constexpr (TY == GGML_Q2_0) {
+      const size_t bl = (size_t)row * (D / 64) + e / 64; const uint32_t p = e & 63, c = p / 16, r = p % 16;
+      const uint32_t q = (Q[bl * 16 + 4 * c + r % 4] >> (2 * (r / 4))) & 3;
+      X[e] = h2f(ptr<const uint16_t>(pc.a[1])[bl]) * ((int)q - 1);
+    } else if (TY == GGML_Q6_K) {
       uint32_t n = yy >> 7, rem = yy & 127, g = rem >> 5, l = rem & 31, lh = l >> 4, t = l & 15;
       size_t qi = (blk * 4 + 2 * n + lh) * 3;
       uint32_t src = Q[(qi + (g & 1)) * 16 + t], qh = Q[(qi + 2) * 16 + t];
@@ -70,7 +87,7 @@ __device__ __forceinline__ void quant32(float v, int lane, int8_t* x8, float* xd
   if (lane == 0) xd[i / 32] = d;
 }
 constexpr int QW = 32, QMAXG = 576 / QW;  // warps; groups of 32 per warp: K <= 32 * QW * QMAXG = 18432
-__global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
+static __global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t K = pc.u0, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
@@ -100,7 +117,7 @@ __global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
 
 // Prefill rows: one 256-thread block per row, same output as k_quant. a4 in [T][K], a5 norm weight (0: none),
 // a6 second input [T][K] (v = silu(x) * u), a0 x8, a1 d, a2 xs16; u0 K, u1 T, f0 eps. Loads are unrolled 8 deep (latency).
-__global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
+static __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t K = pc.u0, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, y = blockIdx.x;
   float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
@@ -148,11 +165,65 @@ __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
 // a lane's weight loads go out before the PDL wait, the activations are read after it, with plain loads:
 // never __ldg (ld.global.nc): that path is only valid for data that does not change while the kernel exists, and with PDL
 // this kernel exists while k_quant writes x8 (seen as wrong logits). griddepcontrol.wait makes plain loads see the writes.
-__host__ __device__ constexpr int mv_units(int ty) { return ty == GGML_Q4_K ? 8 : 4; }   // units per 256 weights
-__host__ __device__ constexpr int mv_loads(int ty) { return ty == GGML_Q4_K ? 2 : 4; }   // uint4 loads per unit
+// Q3_K: unit = 48 B (hmask, qs of half 0, qs of half 1: 128 weights) + 16 B header; Q1_0: unit = one block (16 B of bits,
+// 128 weights) + f16 d; Q2_0: unit = one block (16 B, 64 weights) + f16 d.
+__host__ __device__ constexpr int mv_units(int ty) { return ty == GGML_Q4_K ? 8 : ty == GGML_Q6_K ? 4 : ty == GGML_Q3_K ? 2 : ty == GGML_Q1_0 ? 2 : 4; }  // units per 256 weights
+__host__ __device__ constexpr int mv_loads(int ty) { return ty == GGML_Q4_K ? 2 : ty == GGML_Q6_K || ty == GGML_Q3_K ? 4 : 1; }   // uint4 loads per unit
+// Weight loads of one unit (u-th unit of a row; blk = 256-block index of row, U units per 256).
+template <int TY>
+__device__ __forceinline__ void lowbit_load(uint4* w, uint16_t& dd, uint64_t q, uint64_t h, size_t row, uint32_t NB, int u) {
+  if constexpr (TY == GGML_Q3_K) {
+    const size_t blk = row * NB + u / 2; const uint4* Q = ptr<const uint4>(q) + (blk * 2 + u % 2) * 3;
+    w[0] = __ldcs(Q); w[1] = __ldcs(Q + 1); w[2] = __ldcs(Q + 2); w[3] = __ldg(ptr<const uint4>(h) + blk);
+  } else {
+    const size_t b = row * NB * mv_units(TY) + u; w[0] = __ldcs(ptr<const uint4>(q) + b); dd = __ldg(ptr<const uint16_t>(h) + b);
+  }
+}
+// sum over the unit's weights of w * x (x: int8 x8 + per-32 scale xd + per-16 d*sum xs, indexed by absolute position)
+template <int TY>
+__device__ __forceinline__ float lowbit_dot(const uint4* w, uint16_t dd, int b, int ui, const int8_t* x8, const float* xd, const float* xs) {
+  if constexpr (TY == GGML_Q3_K) {  // w = d (sc - 32) (q3 - 4), q3 = 2 low bits | hmask bit << 2; group (n, j) = 16 positions
+    const uint4 A = w[0], B = w[1], C = w[2], h = w[3]; float tot = 0;
+#pragma unroll
+    for (int n = 0; n < 2; n++)
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int p = b * 256 + 128 * n + 32 * j + 16 * ui; const int4 xv = *(const int4*)(x8 + p); int iq = 0;
+#pragma unroll
+        for (int c = 0; c < 4; c++) iq = __dp4a((int)(((wd(n ? C : B, c) >> (2 * j)) & 0x03030303) | (((wd(A, c) >> (4 * n + j)) & 0x01010101) << 2)), i4(xv, c), iq);
+        tot += q3scale(h, 8 * n + 2 * j + ui) * (xd[p / 32] * iq - 4.f * xs[p / 16]);
+      }
+    return h2f(h.x & 0xFFFF) * tot;
+  } else if constexpr (TY == GGML_Q1_0) {  // w = d (2 bit - 1), 128 positions; repacked: byte i, bit k of word c = position 32c + 4k + i
+    const uint4 q = w[0]; float t = 0;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+      const int p = b * 256 + 128 * ui + 32 * c; const int4 x0 = *(const int4*)(x8 + p), x1 = *(const int4*)(x8 + p + 16); int s1 = 0;
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        s1 = __dp4a((int)((wd(q, c) >> k) & 0x01010101u), i4(x0, k), s1);
+        s1 = __dp4a((int)((wd(q, c) >> (k + 4)) & 0x01010101u), i4(x1, k), s1);
+      }
+      t += 2.f * xd[p / 32] * s1 - (xs[p / 16] + xs[p / 16 + 1]);
+    }
+    return h2f(dd) * t;
+  } else {  // Q2_0: w = d (q - 1), 64 positions; repacked: byte i, pair k of word c = position 16c + 4k + i
+    const uint4 q = w[0]; float t = 0;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+      const int p = b * 256 + 64 * ui + 16 * c; const int4 xv = *(const int4*)(x8 + p); int s1 = 0;
+#pragma unroll
+      for (int k = 0; k < 4; k++) s1 = __dp4a((int)((wd(q, c) >> (2 * k)) & 0x03030303), i4(xv, k), s1);
+      t += xd[p / 32] * s1 - xs[p / 16];
+    }
+    return h2f(dd) * t;
+  }
+}
 __host__ __device__ constexpr int mv_rows(int ty, int K, int nm) {  // rows per warp: >= 64 units per warp, <= 24 loads per lane
+  // low-bit rows are short: more rows per warp, so the block's copy of x (K bytes + scales) serves more weight bytes
+  const bool low = ty == GGML_Q1_0 || ty == GGML_Q2_0;
   int tu = K / 256 * mv_units(ty) * nm, r = 1;
-  while (r < 4 && r * tu < 64) r *= 2;
+  while (r < (low ? 8 : 4) && r * tu < (low ? 16384 / (256 / mv_units(ty)) : 64)) r *= 2;  // low: >= 16K weights per warp (measured)
   while (r > 1 && (r * tu + 31) / 32 * mv_loads(ty) > 24) r /= 2;
   return r;
 }
@@ -171,6 +242,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
     int t = lane + 32 * i; if (t >= NT || !active) continue;
     int m = t / (R * TU), r = (t / TU) % R, u = t % TU;
     size_t blk = (size_t)min(rg * R + r, rows - 1) * NB + u / U;
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], min(rg * R + r, rows - 1), NB, u); continue; }
     if (TY == GGML_Q4_K) {
       const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint4* H = ptr<const uint4>(m ? pc.a[3] : pc.a[1]);
       w[i][0] = __ldcs(Q + blk * 8 + u % U); w[i][1] = __ldg(H + blk);
@@ -199,7 +271,8 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
     int t = lane + 32 * i; if (t >= NT) continue;
     int m = t / (R * TU), r = (t / TU) % R, u = t % TU, b = u / U, ui = u % U;
     float v;
-    if (TY == GGML_Q4_K) {
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) v = lowbit_dot<TY>(w[i], dd[i], b, ui, x8, xd, xs);
+    else if (TY == GGML_Q4_K) {
       int j = ui >> 1, base = b * 256 + 64 * j + 16 * (ui & 1);
       const uint4 h = w[i][1], q = w[i][0];
       int s0, m0, s1, m1; scale_min_r(h, 2 * j, s0, m0); scale_min_r(h, 2 * j + 1, s1, m1);
@@ -255,6 +328,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
     int t = lane + 32 * i; if (t >= NT || !active) continue;
     int m = t / TU, u = t % TU;
     size_t blk = (size_t)row * NB + u / U;
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], row, NB, u); continue; }
     if (TY == GGML_Q4_K) {
       const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint4* H = ptr<const uint4>(m ? pc.a[3] : pc.a[1]);
       w[i][0] = __ldcs(Q + blk * 8 + u % U); w[i][1] = __ldg(H + blk);
@@ -274,7 +348,14 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
   for (int i = 0; i < IT; i++) {
     int t = lane + 32 * i; if (t >= NT) continue;
     int m = t / TU, u = t % TU, b = u / U, ui = u % U;
-    if (TY == GGML_Q4_K) {
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) {
+#pragma unroll
+      for (int c = 0; c < MVB_NC; c++) {
+        if (c >= nc) break;
+        const float v = lowbit_dot<TY>(w[i], dd[i], b, ui, X8 + (size_t)c * K, XD + (size_t)c * (K / 32), XS + (size_t)c * (K / 16));
+        if (m) acc[c][NM - 1] += v; else acc[c][0] += v;
+      }
+    } else if (TY == GGML_Q4_K) {
       int j = ui >> 1, base = b * 256 + 64 * j + 16 * (ui & 1);
       const uint4 h = w[i][1], q = w[i][0];
       int s0, m0, s1, m1; scale_min_r(h, 2 * j, s0, m0); scale_min_r(h, 2 * j + 1, s1, m1);
@@ -477,8 +558,8 @@ __global__ void __launch_bounds__(HD) k_attn_merge(PC pc) {
 
 // ---- greedy pick: a0 logits, u0 vocab. Records the token in state (a7) and its host mirror (a2), advances pos.
 // u1 = 1 (verify): row y's pick goes to a1[y], state untouched.
-__global__ void k_setw(PC pc) { pdl_trigger(); pdl_wait(); if (threadIdx.x == 0) ptr<uint32_t>(pc.a[7])[pc.u0] = pc.u1; }  // state[u0] = u1
-__global__ void __launch_bounds__(1024) k_argmax(PC pc) {
+static __global__ void k_setw(PC pc) { pdl_trigger(); pdl_wait(); if (threadIdx.x == 0) ptr<uint32_t>(pc.a[7])[pc.u0] = pc.u1; }  // state[u0] = u1
+static __global__ void __launch_bounds__(1024) k_argmax(PC pc) {
   pdl_trigger(); pdl_wait();
   __shared__ float bv[32]; __shared__ uint32_t bi[32];
   const float* L = ptr<float>(pc.a[0]) + (size_t)pc.u0 * blockIdx.y;
@@ -551,7 +632,14 @@ __global__ void __launch_bounds__(256, GMINB) k_gemm(PC pc) {
     for (int t = 0; t < 2; t++) {
       uint32_t e = tid + 256 * t, r = e / 4, w = e % 4; size_t blk = (size_t)min(m0 + r, rows - 1) * NB + st / 2;
       if (TY == GGML_Q4_K) { fq[t] = ptr<const uint4>(pc.a[0])[blk * 8 + 4 * (st % 2) + w]; fh[t] = ptr<const uint4>(pc.a[1])[blk]; }
-      else {
+      else if constexpr (TY == GGML_Q3_K) {  // item w: unit u = w / 2 (qs of half st % 2, hmask), groups j = 2 (w % 2) + 0, 1
+        const size_t qi = (blk * 2 + (w >> 1)) * 3;
+        fq[t] = ptr<const uint4>(pc.a[0])[qi + 1 + st % 2]; fc[t] = ptr<const uint4>(pc.a[0])[qi]; fh[t] = ptr<const uint4>(pc.a[1])[blk];
+      } else if constexpr (TY == GGML_Q1_0) {  // one block of 128 per step; item w = word w
+        const size_t b1 = (size_t)min(m0 + r, rows - 1) * (K / 128) + st; fq[t] = ptr<const uint4>(pc.a[0])[b1]; fd[t] = h2f(ptr<const uint16_t>(pc.a[1])[b1]);
+      } else if constexpr (TY == GGML_Q2_0) {  // two blocks of 64 per step; item w: block w / 2, words 2 (w % 2), +1
+        const size_t b2 = (size_t)min(m0 + r, rows - 1) * (K / 64) + 2 * st + (w >> 1); fq[t] = ptr<const uint4>(pc.a[0])[b2]; fd[t] = h2f(ptr<const uint16_t>(pc.a[1])[b2]);
+      } else {
         uint32_t lh = (w >> 1) & 1, sel = w & 1; size_t qi = (blk * 4 + 2 * (st % 2) + lh) * 3;
         fq[t] = ptr<const uint4>(pc.a[0])[qi + sel]; fc[t] = ptr<const uint4>(pc.a[0])[qi + 2]; fh[t] = ptr<const uint4>(pc.a[1])[blk];
         fd[t] = h2f(ptr<const uint16_t>(pc.a[2])[blk]);
@@ -573,6 +661,34 @@ __global__ void __launch_bounds__(256, GMINB) k_gemm(PC pc) {
         *(uint4*)(Wq + r * GRS + 16 * (4 * jl + h + 2)) = make_uint4((q.x >> 4) & 0x0F0F0F0F, (q.y >> 4) & 0x0F0F0F0F, (q.z >> 4) & 0x0F0F0F0F, (q.w >> 4) & 0x0F0F0F0F);
         int sc, mn; scale_min_r(fh[t], 4 * (st % 2) + w, sc, mn);
         Ws[r * 4 + w] = h2f(fh[t].x & 0xFFFF) * sc; Wm[r * 4 + w] = h2f(fh[t].x >> 16) * mn;
+      } else if constexpr (TY == GGML_Q3_K) {  // q3 - 4 as int8 (q3 ^ 4, then sign-extend bit 2), scale d (sc - 32) per 16
+        const uint32_t u = w >> 1, n = st % 2;
+#pragma unroll
+        for (int jj = 0; jj < 2; jj++) {
+          const uint32_t j = 2 * (w & 1) + jj; uint32_t o[4];
+#pragma unroll
+          for (int k = 0; k < 4; k++) {
+            const uint32_t q = ((wd(fq[t], k) >> (2 * j)) & 0x03030303) | (((wd(fc[t], k) >> (4 * n + j)) & 0x01010101) << 2), m = q ^ 0x04040404;
+            o[k] = m | (((m & 0x04040404) >> 2) * 0xF8);
+          }
+          *(uint4*)(Wq + r * GRS + 32 * j + 16 * u) = make_uint4(o[0], o[1], o[2], o[3]);
+          Ws[r * 8 + 2 * j + u] = h2f(fh[t].x & 0xFFFF) * q3scale(fh[t], 8 * n + 2 * j + u);
+        }
+      } else if constexpr (TY == GGML_Q1_0) {  // word w = positions 32w..: byte i, bit k = position 4k + i -> 2 bit - 1 as int8
+        uint32_t o[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) o[k] = ~(((wd(fq[t], w) >> k) & 0x01010101u) * 0xFEu);
+        *(uint4*)(Wq + r * GRS + 32 * w) = make_uint4(o[0], o[1], o[2], o[3]); *(uint4*)(Wq + r * GRS + 32 * w + 16) = make_uint4(o[4], o[5], o[6], o[7]);
+        Ws[r * 8 + 2 * w] = Ws[r * 8 + 2 * w + 1] = fd[t];
+      } else if constexpr (TY == GGML_Q2_0) {  // words c = 2 (w % 2), +1 of block w / 2: byte i, pair k = position 16c + 4k + i -> q - 1
+#pragma unroll
+        for (int cc = 0; cc < 2; cc++) {
+          const uint32_t c = 2 * (w & 1) + cc; uint32_t o[4];
+#pragma unroll
+          for (int k = 0; k < 4; k++) o[k] = ((((wd(fq[t], c) >> (2 * k)) & 0x03030303) | 0x80808080) - 0x01010101) ^ 0x80808080;
+          *(uint4*)(Wq + r * GRS + 64 * (w >> 1) + 16 * c) = make_uint4(o[0], o[1], o[2], o[3]);
+          Ws[r * 8 + 4 * (w >> 1) + c] = fd[t];
+        }
       } else {  // item (r, lh, sel): unit 2n + lh, source A (sel 0) or B (sel 1) -> groups g = sel, sel + 2 at slot 2g + lh
         uint32_t lh = (w >> 1) & 1, sel = w & 1, n = st % 2;
 #pragma unroll
