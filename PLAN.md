@@ -24,4 +24,4 @@ every path; results on all test models, not just one.
 4. (done: code_edit 1390 vs 694 tok/s, summarize 238 vs 162) Speculative decoding: batched verify pass, n-gram / draft drafts, sampled acceptance.
 5. (Q3_K / Q1_0 / Q2_0 work, 5-29% behind llama.cpp; Qwen3.5 not yet) Other formats and architectures: Q3_K, Q1_0, Q2_0, Qwen3.5 hybrid; check on every test model.
 6. (server done) Server (OpenAI API) + final report.
-7. Extra (Miles): the finished engine with the memory overclocked to the max in LACT, next to stock numbers.
+7. (done: memory OC worth ~1%, bandwidth capped at ~390 GB/s) Extra (Miles): the finished engine with the memory overclocked to the max in LACT, next to stock numbers.

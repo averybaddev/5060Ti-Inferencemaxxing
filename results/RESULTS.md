@@ -76,3 +76,23 @@ tensor-core prefill path with 32-token tiles (~12 ms for 8 to 32 tokens). Checke
 Sampled (temperature 0.7, top-p 0.9, seed 1), tok/s, ours plain / ngram / draft / ngram+draft: code_edit 117 / 1093 /
 241 / 1152, summarize 121 / 223 / 169 / 220, story 115 / 115 / 117 / 116. `build/ours samptest`: the accept/reject
 rule reproduces the sampler's distribution (worst deviation 0.0013 over 400k draws).
+
+## Step 7: memory overclock (LACT)
+The card was already set in LACT to the maximum memory offset (+6000 MHz: 17001 MHz instead of 14001) with core
+offset +400 and locked ranges 2000-3100 (core) / 10000-17001 (memory); every number above was measured there.
+`tools/oc_bench.sh`, same runs at stock memory (offset 0, the rest unchanged):
+
+| | memory +6000 (17001 MHz) | stock memory (14001 MHz) |
+|---|---|---|
+| read bandwidth (`proto/bandwidth.cu`) | 389 GB/s | 387 GB/s |
+| ours tg128 / at depth 4000 | 124.9 / 105.6 | 123.8 / 104.4 |
+| ours pp512 / pp2048 | 7379 / 7045 | 7340 / 6993 |
+| ours Bonsai-8B Q1_0 tg128 | 213.3 | 211.4 |
+| ours n-gram spec, code_edit | 1386 | 1332 |
+| llama.cpp tg128 / pp512 | 123.5 / 7505 | 122.0 / 7430 |
+
+The memory overclock is worth about 1%: measured bandwidth is 383-390 GB/s at every offset from 0 to +6000 (the
+memory clock does change under load: 13801 vs 17001 MHz), and also with the core capped at 2000 MHz (386 GB/s). Reads
+stop at ~390 GB/s (87% of the 448 GB/s spec) whatever the clocks. Decode does follow the core clock (115.6 tok/s with the
+core capped at 2000 MHz, 120.4 at 2500, 124.9 at 3100): the non-bandwidth part of a token. Raising the core cap to
+3487 changes nothing: under this load the card boosts to ~3120 MHz (power / voltage limit). Settings restored after.
