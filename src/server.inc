@@ -13,6 +13,28 @@
 #include "chat.h"  // llama.cpp common: the model's Jinja chat template, rendered exactly as llama-server does
 #undef die  // common.h's macro would shadow the engine's die()
 #include <mutex>
+#include <csignal>
+#include <thread>
+#include <sys/socket.h>
+#include <netinet/in.h>
+
+// Port hygiene for engine swaps on one port: SIGTERM / SIGINT reset the server's open connections (linger 0: no TIME_WAIT
+// left on the port, so the next server binds at once) and exit. A self-pipe wakes a watcher thread (CUDA threads exist
+// before ours, so the signal may land on any thread).
+static int g_sigpipe[2] = {-1, -1};
+static void on_stop_signal(int) { char c = 1; if (write(g_sigpipe[1], &c, 1) < 0) {} }
+static void reset_port_and_exit(int port) {
+  for (int fd = 3; fd < 4096; fd++) {
+    sockaddr_storage a{}; socklen_t n = sizeof a;
+    if (getsockname(fd, (sockaddr*)&a, &n) != 0) continue;
+    const int p = a.ss_family == AF_INET ? ntohs(((sockaddr_in*)&a)->sin_port) : a.ss_family == AF_INET6 ? ntohs(((sockaddr_in6*)&a)->sin6_port) : -1;
+    if (p != port) continue;
+    sockaddr_storage peer{}; socklen_t pn = sizeof peer;
+    if (getpeername(fd, (sockaddr*)&peer, &pn) == 0) { linger l{1, 0}; setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof l); }
+    close(fd);
+  }
+  _exit(0);
+}
 using json = nlohmann::json;
 
 struct Vocab {
@@ -145,6 +167,18 @@ static int serve(Engine& e, int argc, char** argv) {
   if (spec) G.calibrate(0, 0, 1);  // pass costs measured now, not inside the first request (the KV cache is empty)
   std::mutex mu;  // one generation at a time (one GPU, one KV cache)
   httplib::Server srv;
+  // SO_REUSEADDR (httplib only sets SO_REUSEPORT): start even while the port has TIME_WAIT connections from the last server
+  srv.set_socket_options([](socket_t sock) {
+    int one = 1; setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+  });
+  // idle keep-alive connections are left for the client to close (the closing side keeps the TIME_WAIT), so the pool
+  // has room for a client's whole connection pool
+  srv.set_keep_alive_timeout(3600); srv.set_keep_alive_max_count(1000000);
+  srv.new_task_queue = [] { return new httplib::ThreadPool(64); };
+  if (pipe(g_sigpipe) == 0) {
+    struct sigaction sa{}; sa.sa_handler = on_stop_signal; sigaction(SIGTERM, &sa, nullptr); sigaction(SIGINT, &sa, nullptr);
+    std::thread([port] { char c; while (read(g_sigpipe[0], &c, 1) < 0) {} fprintf(stderr, "stopping\n"); reset_port_and_exit(port); }).detach();
+  }
 
   srv.Get("/health", [](const httplib::Request&, httplib::Response& res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
   srv.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
