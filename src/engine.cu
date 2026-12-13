@@ -834,9 +834,6 @@ static int samptest() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "samptest") return samptest();
-#ifdef OURS_SERVER
-  if (argc == 2 && std::string(argv[1]) == "thinktest") return thinktest();
-#endif
   if (argc < 3 || (argc < 4 && std::string(argv[1]) != "serve")) die("usage: ours check|pp|bench|gen|vbench|pfcmp <model> ... | ours-server serve <model> [options]");
   std::string cmd = argv[1];
   CK(cudaSetDevice(0)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0)); nsm = pr.multiProcessorCount;

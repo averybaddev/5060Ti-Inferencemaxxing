@@ -30,7 +30,7 @@ include_usage`, `stop`, `max_tokens`, `temperature` / `top_p` / `top_k` / `seed`
 Speculative decoding by default (n-gram, plus the draft model with `--draft`); one generation at a time; a request that
 shares a prefix with the previous one reuses its KV cache. Tokenizer and chat template come from libllama
 (`LLAMA_DIR`, default `~/llama.cpp-b12845`, vocabulary only), HTTP from its vendored cpp-httplib.
-Self-tests: `build/ours samptest`, `build/ours-server thinktest`.
+Self-test: `build/ours samptest`.
 
 `OURS_PREFILL=k` makes `check` run the first k positions through the prefill. `OURS_KV8=1`: int8 KV cache.
 `OURS_CTX`: context size (default 4096).

@@ -59,14 +59,20 @@ struct Vocab {
     return n > 0 ? std::string(buf, n) : std::string();
   }
   common_chat_templates_ptr tmpls;
-  // Renders body.messages with the model's chat template and tokenizes it; text = the rendered prompt. Template options as
-  // llama-server takes them: every chat_template_kwargs key goes to the template; enable_thinking (bool) switches thinking;
-  // reasoning_effort (OpenAI field) goes to the template, checked against its levels, "none" = no thinking.
-  // Throws on bad input (caught -> 400).
-  std::vector<int32_t> chat(const json& body, std::string& text) {
+  // A chat request as llama-server takes it (llama.cpp's own parsers and chat session): messages (incl. tool results and
+  // assistant tool_calls), tools / tool_choice / parallel_tool_calls, chat_template_kwargs (each key to the template;
+  // enable_thinking bool), reasoning_effort (checked against the template's levels, "none" = no thinking). Returns the
+  // prompt tokens (template text with special tokens, user text without); sess parses the reply. Throws on bad input.
+  std::vector<int32_t> chat(const json& body, common_reasoning_format rf, std::shared_ptr<common_chat_session>& sess) {
     if (!tmpls) tmpls = common_chat_templates_init(m, "");
-    const json& msgs = body.at("messages");
-    common_chat_templates_inputs in; in.use_jinja = true; in.add_generation_prompt = true; in.enable_thinking = true;
+    const auto caps = common_chat_templates_get_caps(tmpls.get());
+    common_chat_templates_inputs in; in.use_jinja = true; in.add_generation_prompt = true; in.enable_thinking = true; in.reasoning_format = rf;
+    if (!body.contains("messages") || !body["messages"].is_array()) throw std::runtime_error("messages must be an array");
+    in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(body["messages"].dump()));
+    const json tools = body.value("tools", json());
+    if (tools.is_array() && !tools.empty()) in.tools = common_chat_tools_parse_oaicompat(common_json::parse(tools.dump()));
+    in.tool_choice = common_chat_tool_choice_parse_oaicompat(common_json::parse(body.value("tool_choice", json("auto")).dump()), in.tools);
+    in.parallel_tool_calls = body.contains("parallel_tool_calls") ? body["parallel_tool_calls"].get<bool>() : caps.at("supports_parallel_tool_calls").get<bool>();
     if (body.contains("chat_template_kwargs")) {
       if (!body["chat_template_kwargs"].is_object()) throw std::runtime_error("chat_template_kwargs must be an object");
       for (auto& it : body["chat_template_kwargs"].items()) in.chat_template_kwargs[it.key()] = it.value().dump();
@@ -79,7 +85,6 @@ struct Vocab {
     if (body.contains("reasoning_effort")) {
       if (!body["reasoning_effort"].is_string()) throw std::runtime_error("reasoning_effort must be a string");
       const std::string eff = body["reasoning_effort"].get<std::string>();
-      const auto caps = common_chat_templates_get_caps(tmpls.get());
       const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>(), rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
       if (eff == "none") {
         in.enable_thinking = false;
@@ -93,19 +98,9 @@ struct Vocab {
         in.chat_template_kwargs["reasoning_effort"] = json(eff).dump();
       }
     }
-    if (!msgs.is_array()) throw std::runtime_error("messages must be an array");
-    for (auto& mm : msgs) {
-      common_chat_msg cm; cm.role = mm.at("role").get<std::string>();
-      const json& c = mm.at("content");
-      if (c.is_string()) cm.content = c.get<std::string>();
-      else if (c.is_array()) { for (auto& part : c) if (part.value("type", "") == "text") cm.content += part.value("text", ""); }
-      else if (!c.is_null()) throw std::runtime_error("content must be a string or an array of parts");
-      in.messages.push_back(cm);
-    }
-    common_chat_params p = common_chat_templates_apply(tmpls.get(), in);
-    std::vector<int32_t> toks; text.clear(); bool first = true;
-    for (auto& part : p.prompt.parts) {
-      text += part.text;
+    sess = std::make_shared<common_chat_session>(tmpls.get(), v, in);
+    std::vector<int32_t> toks; bool first = true;
+    for (auto& part : sess->prompt().parts) {
       int n = -llama_tokenize(v, part.text.data(), part.text.size(), nullptr, 0, first, !part.is_input);
       std::vector<int32_t> t(std::max(n, 0));
       if (n > 0 && llama_tokenize(v, part.text.data(), part.text.size(), t.data(), n, first, !part.is_input) != n) throw std::runtime_error("tokenize failed");
@@ -128,59 +123,6 @@ static size_t utf8_whole(const std::string& s) {
   return n;
 }
 
-// Splits a reply into reasoning (<think> ... </think>) and content, as llama-server's --reasoning-format deepseek does.
-// Pieces arrive in order; a possible tag start is held back until the next piece decides it.
-struct ThinkSplit {
-  bool think, started = false, lstrip = false; std::string buf;  // lstrip: drop newlines right after </think>
-  explicit ThinkSplit(bool open) : think(open) {}  // open: the prompt already opened the block (Qwen3 / Qwen3.5 templates)
-  template <class Out> void put(const std::string& d, Out out, bool last = false) {  // out(text, reasoning?)
-    buf += d;
-    for (;;) {
-      if (!started && !think) {  // the reply itself may open the block (after leading whitespace)
-        size_t w = buf.find_first_not_of(" \n"); if (w == std::string::npos) { if (last) break; return; }
-        std::string r = buf.substr(w);
-        if (r.compare(0, 7, "<think>") == 0) { buf = r.substr(7); think = true; started = true; continue; }
-        if (!last && std::string("<think>").compare(0, r.size(), r) == 0) return;  // could still become the tag
-        started = true;
-      }
-      if (think) {
-        size_t f = buf.find("</think>");
-        if (f != std::string::npos) {
-          if (f) out(buf.substr(0, f), true);
-          buf.erase(0, f + 8); think = false; started = true; lstrip = true;
-          continue;
-        }
-        size_t keep = last ? 0 : std::min<size_t>(7, buf.size()), n = utf8_whole(buf.substr(0, buf.size() - keep));
-        if (n) { out(buf.substr(0, n), true); buf.erase(0, n); }
-        return;
-      }
-      break;
-    }
-    if (lstrip) { size_t w = buf.find_first_not_of('\n'); if (w == std::string::npos) { buf.clear(); return; } buf.erase(0, w); lstrip = false; }
-    if (!buf.empty()) { out(buf, false); buf.clear(); }
-  }
-};
-
-// ours-server thinktest: ThinkSplit gives the same split however the reply is cut into pieces.
-static int thinktest() {
-  struct Case { bool open; std::string in, r, c; };
-  std::vector<Case> cs = {{true, "plan it\n</think>\n\nAnswer: 42", "plan it\n", "Answer: 42"},
-                          {false, "\n<think>why</think>Yes", "why", "Yes"},
-                          {false, "No tags here <think> inline", "", "No tags here <think> inline"},
-                          {true, "unfinished thought", "unfinished thought", ""},
-                          {false, "<thi", "", "<thi"}};
-  int bad = 0;
-  for (auto& c : cs)
-    for (size_t a = 0; a <= c.in.size(); a++) for (size_t b = a; b <= c.in.size(); b++) {
-      ThinkSplit ts(c.open); std::string r, t;
-      auto o = [&](const std::string& x, bool isr) { (isr ? r : t) += x; };
-      ts.put(c.in.substr(0, a), o); ts.put(c.in.substr(a, b - a), o); ts.put(c.in.substr(b), o, true);
-      if (r != c.r || t != c.c) { if (!bad++) fprintf(stderr, "thinktest: '%s' cut %zu/%zu -> r='%s' c='%s'\n", c.in.c_str(), a, b, r.c_str(), t.c_str()); }
-    }
-  printf("thinktest: %s\n", bad ? "FAIL" : "ok");
-  return bad ? 1 : 0;
-}
-
 static int serve(Engine& e, int argc, char** argv) {
   std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek"; int port = 8090; int spec = -1;
   double d_temp = 0.8, d_top_p = 0.95, d_min_p = 0.05; int d_top_k = 40; long long d_seed = -1;  // llama-server's defaults
@@ -190,7 +132,7 @@ static int serve(Engine& e, int argc, char** argv) {
     else if (k == "--draft") draft = v; else if (k == "--alias") alias = v;
     else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());
     else if (k == "--top-k") d_top_k = atoi(v.c_str()); else if (k == "--min-p") d_min_p = atof(v.c_str()); else if (k == "--seed") d_seed = atoll(v.c_str());
-    else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none") die("--reasoning-format: deepseek or none"); }
+    else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none" && v != "auto") die("--reasoning-format: deepseek, auto or none"); }
     else die(("unknown option " + k).c_str());
   }
   if (spec < 0) spec = draft.empty() ? 1 : 3;  // default: n-gram drafts, plus the draft model when one is given
@@ -271,10 +213,10 @@ static int serve(Engine& e, int argc, char** argv) {
     auto fail = [&](int code, const std::string& msg) {
       res.status = code; res.set_content(json{{"error", {{"message", msg}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
     };
-    json body; std::string text; std::vector<int32_t> prompt;
+    json body; std::vector<int32_t> prompt; std::shared_ptr<common_chat_session> sess;
     try {
       body = json::parse(req.body);
-      if (chat) prompt = vocab.chat(body, text); else { text = body.at("prompt").get<std::string>(); prompt = vocab.tokenize(text); }
+      if (chat) prompt = vocab.chat(body, common_reasoning_format_from_name(rformat), sess); else prompt = vocab.tokenize(body.at("prompt").get<std::string>());
     } catch (const std::exception& ex) { return fail(400, std::string("bad request: ") + ex.what()); }
     uint32_t room = e.maxctx > prompt.size() + Engine::VT ? e.maxctx - prompt.size() - Engine::VT : 0;
     if (prompt.empty() || room == 0) return fail(400, "prompt is empty or does not fit the context (" + std::to_string(e.maxctx) + " tokens)");
@@ -296,37 +238,65 @@ static int serve(Engine& e, int argc, char** argv) {
       if (body["stop"].is_string()) stops.push_back(body["stop"]);
       else if (body["stop"].is_array()) for (auto& x : body["stop"]) if (x.is_string() && !x.get<std::string>().empty()) stops.push_back(x);
     }
+    if (sess) for (auto& x : sess->additional_stops()) if (!x.empty()) stops.push_back(x);
     bool stream = body.value("stream", false), usage_chunk = stream && body.value("stream_options", json::object()).value("include_usage", false);
     std::string id = (chat ? "chatcmpl-" : "cmpl-") + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     long created = time(nullptr);
 
-    // Runs the generation; out(delta) gets text pieces as they become final (false = client gone).
-    // the stream provider runs after this handler returns: request state is copied, only server-lifetime objects are referenced
-    // chat with --reasoning-format deepseek: the <think> block goes to out(text, true) (reasoning_content), the rest to out(text, false)
-    std::string tail = text.substr(text.size() > 16 ? text.size() - 16 : 0); while (!tail.empty() && (tail.back() == '\n' || tail.back() == ' ')) tail.pop_back();
-    bool split = chat && rformat == "deepseek", opened = tail.size() >= 7 && tail.compare(tail.size() - 7, 7, "<think>") == 0;
-    auto run = [=, &mu, &G, &vocab](const std::function<bool(const std::string&, bool)>& out0, std::string& all, std::string& rall, std::string& finish, Generator::Stats& st) {
-      ThinkSplit ts(opened); bool ok2 = true;
-      auto out = [&](const std::string& d, bool last = false) {
-        if (!split) { all += d; return out0(d, false); }
-        ts.put(d, [&](const std::string& x, bool r) { (r ? rall : all) += x; if (!out0(x, r)) ok2 = false; }, last);
+    // Runs the generation; out0(delta) gets OpenAI deltas as text becomes final (false = client gone); fin = the final
+    // message (chat: content / reasoning_content / tool_calls parsed by the chat session, as llama-server does).
+    // The stream provider runs after this handler returns: request state is copied, only server-lifetime objects are referenced.
+    auto run = [=, &mu, &G, &vocab](const std::function<bool(const json&)>& out0, json& fin, std::string& finish, Generator::Stats& st) {
+      common_chat_msg prev; prev.role = "assistant"; std::string all; bool ok2 = true; std::vector<std::string> ids;  // tool call ids by index
+      auto gen_id = [] {  // as llama-server: 32 random alphanumerics for a tool call the model gave no id
+        static const char* a = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; std::mt19937 g(std::random_device{}());
+        std::string r(32, ' '); for (auto& c : r) c = a[g() % 62]; return r;
+      };
+      auto deltas = [&](common_chat_msg now) {
+        if (now.empty()) return;
+        now.set_tool_call_ids(ids, gen_id);
+        for (auto& d : common_chat_msg_diff::compute_diffs(prev, now)) {
+          json delta = json::object();
+          if (!d.reasoning_content_delta.empty()) delta["reasoning_content"] = d.reasoning_content_delta;
+          if (!d.content_delta.empty()) delta["content"] = d.content_delta;
+          if (d.tool_call_index != std::string::npos) {
+            json tc = {{"index", d.tool_call_index}};
+            if (!d.tool_call_delta.id.empty()) { tc["id"] = d.tool_call_delta.id; tc["type"] = "function"; }
+            json fn = json::object();
+            if (!d.tool_call_delta.name.empty()) fn["name"] = d.tool_call_delta.name;
+            if (!d.tool_call_delta.arguments.empty()) fn["arguments"] = d.tool_call_delta.arguments;
+            if (!fn.empty()) tc["function"] = fn;
+            delta["tool_calls"] = json::array({tc});
+          }
+          if (!delta.empty() && !out0(delta)) ok2 = false;
+        }
+        prev = now;
+      };
+      auto out = [&](const common_chat_input& d) {  // text with each piece's token id at its first byte (the parser matches tokens)
+        if (!sess) { all += d.text; return out0(json{{"content", d.text}}); }
+        if (!d.empty()) deltas(sess->feed(d));
         return ok2;
       };
       std::lock_guard<std::mutex> lk(mu);
-      std::string pend; size_t hold = 0; for (auto& s2 : stops) hold = std::max(hold, s2.size() - 1);
+      common_chat_input pend; size_t hold = 0; for (auto& s2 : stops) hold = std::max(hold, s2.size() - 1);
       finish = "length"; bool alive = true;
       auto emit = [&](int32_t t) {
         if (vocab.eog(t)) { finish = "stop"; return false; }
-        pend += vocab.piece(t);
-        for (auto& s2 : stops) { size_t f = pend.find(s2); if (f != std::string::npos) { pend.resize(f); finish = "stop"; } }
-        size_t ok = utf8_whole(pend);
-        if (finish != "stop") ok = ok > hold ? utf8_whole(pend.substr(0, ok - hold)) : 0;  // keep a possible stop-string start
-        if (ok) { std::string d = pend.substr(0, ok); pend.erase(0, ok); if (!out(d)) alive = false; }
+        pend.append(vocab.piece(t), t);
+        for (auto& s2 : stops) { size_t f = pend.text.find(s2); if (f != std::string::npos) { pend.truncate(f); finish = "stop"; } }
+        size_t ok = utf8_whole(pend.text);
+        if (finish != "stop") ok = ok > hold ? utf8_whole(pend.text.substr(0, ok - hold)) : 0;  // keep a possible stop-string start
+        if (ok) { common_chat_input d = pend.substr(0, ok); pend = pend.substr(ok); if (!out(d)) alive = false; }
         return finish != "stop" && alive;
       };
       Sampler smp(temp, top_p, top_k_u, seed, min_p);
       st = G.generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr);
-      if (alive) out(pend, true);  // the rest, and whatever the splitter held back
+      if (!sess) { if (alive && !pend.empty()) out(pend); fin = json{{"text", all}}; return; }
+      common_chat_msg last = sess->finish(alive ? pend : common_chat_input());
+      last.set_tool_call_ids(ids, gen_id);
+      if (alive) deltas(last);
+      fin = json::parse(last.to_json_oaicompat().dump());
+      if (!last.tool_calls.empty() && finish == "stop") finish = "tool_calls";
     };
     auto usage = [=](const Generator::Stats& st) {
       return json{{"prompt_tokens", prompt.size()}, {"completion_tokens", st.made}, {"total_tokens", prompt.size() + st.made},
@@ -345,12 +315,12 @@ static int serve(Engine& e, int argc, char** argv) {
     };
 
     if (!stream) {
-      std::string all, rall, finish; Generator::Stats st;
-      run([](const std::string&, bool) { return true; }, all, rall, finish, st);
+      json fin; std::string finish; Generator::Stats st;
+      run([](const json&) { return true; }, fin, finish, st);
       json j = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created}, {"model", alias},
                 {"usage", usage(st)}, {"timings", timings(st)}};
-      j["choices"] = json::array({chat ? json{{"index", 0}, {"message", rall.empty() ? json{{"role", "assistant"}, {"content", all}} : json{{"role", "assistant"}, {"content", all}, {"reasoning_content", rall}}}, {"finish_reason", finish}}
-                                       : json{{"index", 0}, {"text", all}, {"finish_reason", finish}}});
+      j["choices"] = json::array({chat ? json{{"index", 0}, {"message", fin}, {"finish_reason", finish}}
+                                       : json{{"index", 0}, {"text", fin["text"]}, {"finish_reason", finish}}});
       res.set_content(j.dump(), "application/json");
       return;
     }
@@ -358,8 +328,8 @@ static int serve(Engine& e, int argc, char** argv) {
     res.set_chunked_content_provider("text/event-stream", [=](size_t, httplib::DataSink& sink) {
       auto send = [&](const std::string& s2) { return sink.write(s2.data(), s2.size()); };
       if (chat && !send(chunk({{"role", "assistant"}, {"content", ""}}, nullptr))) { sink.done(); return true; }
-      std::string all, rall, finish; Generator::Stats st;
-      run([&](const std::string& d, bool r) { return send(chunk({{r ? "reasoning_content" : "content", d}}, nullptr)); }, all, rall, finish, st);
+      json fin; std::string finish; Generator::Stats st;
+      run([&](const json& d) { return send(chunk(d, nullptr)); }, fin, finish, st);
       send(chunk(json::object(), finish));
       if (usage_chunk) {
         json u = {{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias}, {"choices", json::array()},
