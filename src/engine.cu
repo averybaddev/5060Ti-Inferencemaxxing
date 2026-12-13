@@ -200,7 +200,7 @@ struct Engine {
     munmap(g.map, g.size);
     CK(cudaMalloc(&kv, (size_t)2 * NL * kvbytes()));
     size_t n = 0; std::vector<size_t> offs; auto carve = [&](size_t floats) { offs.push_back(n); n += (floats * 4 + 255) / 256 * 256; };
-    carve(D); carve(NH * HD); carve(NKV * HD); carve(NKV * HD); carve(NH * HD); carve(F); carve(SPLITS * NH * HD); carve(SPLITS * NH * 2); carve(NV); carve(std::max({D, F, NH * HD}) / 4); carve(std::max({D, F, NH * HD}) / 32); carve(std::max({D, F, NH * HD}) / 16);
+    carve(D); carve(NH * HD); carve(NKV * HD); carve(NKV * HD); carve(NH * HD); carve(F); carve(VMAX * SPLITS * NH * HD); carve(VMAX * SPLITS * NH * 2); carve(NV); carve(std::max({D, F, NH * HD}) / 4); carve(std::max({D, F, NH * HD}) / 32); carve(std::max({D, F, NH * HD}) / 16);
     CK(cudaMalloc(&act, n)); CK(cudaMemset(act, 0, n));
     uint64_t a = (uint64_t)act; x = a + offs[0]; q = a + offs[1]; k = a + offs[2]; v = a + offs[3]; att = a + offs[4]; ffn = a + offs[5];
     opart = a + offs[6]; mlpart = a + offs[7]; logits_a = a + offs[8]; x8 = a + offs[9]; xd = a + offs[10]; xs = a + offs[11];
@@ -240,9 +240,98 @@ struct Engine {
     if (!as) die("query heads per KV head must be 1, 2, 4 or 8");
     reg("attn_split", as, 256, (size_t)G * mc * 4); attn_mc = mc;
     reg("attn_merge", (const void*)k_attn_merge<128>, 128);
-    reg("argmax", (const void*)k_argmax, 1024); reg("quant", (const void*)k_quant, 32 * QW);
+    const void* ap = nullptr;
+#define AP(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true> : (const void*)k_attn_prefill<GG, false>;
+    AP(1) AP(2) AP(4) AP(8)
+#undef AP
+    reg("attn_prefill", ap, 32 * G);
+    reg("argmax", (const void*)k_argmax, 1024); reg("quant", (const void*)k_quant, 32 * QW); reg("quant_rows", (const void*)k_quant_rows, 256);
   }
   uint32_t attn_mc = 0;
+
+  // ---- Prefill: the prompt in micro-batches of up to UB tokens, tensor-core GEMMs ----
+  static constexpr uint32_t UB = 512, VMAX = 64, LOGROWS = 64;  // VMAX: attention rows per launch (partials buffer)
+  uint8_t* pf = nullptr; uint64_t PX, PQ8, PD8, PS16, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
+  static constexpr size_t GSMEM = (size_t)(GBM + GBN) * GRS + (GBM * 8 + GBN * 8) * 4;
+  void pf_init() {
+    if (pf) return;
+    uint32_t Kmax = std::max({D, F, NH * HD});
+    size_t n = 0; std::vector<size_t> o; auto sz = [&](size_t b) { o.push_back(n); n += (b + 255) / 256 * 256; };
+    sz((size_t)UB * D * 4); sz((size_t)UB * Kmax); sz((size_t)UB * Kmax / 32 * 4); sz((size_t)UB * Kmax / 16 * 4); sz((size_t)UB * NH * HD * 4);
+    sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NH * HD * 4); sz((size_t)UB * F * 4); sz((size_t)UB * F * 4); sz((size_t)LOGROWS * NV * 4);
+    CK(cudaMalloc(&pf, n)); uint64_t b = (uint64_t)pf;
+    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10];
+    CK(cudaHostAlloc(&pfl, (size_t)LOGROWS * NV * 4, 0));
+    auto gp = [&](const Mat& m) {
+      for (int add = 0; add < 2; add++) {
+        std::string k = gk(m, add); if (P.count(k)) continue;
+        const void* f = m.type == GGML_Q6_K ? (add ? (const void*)k_gemm<GGML_Q6_K, true> : (const void*)k_gemm<GGML_Q6_K, false>)
+                                            : (add ? (const void*)k_gemm<GGML_Q4_K, true> : (const void*)k_gemm<GGML_Q4_K, false>);
+        reg(k, f, 256, GSMEM);
+      }
+    };
+    for (auto& y : L) { gp(y.q); gp(y.k); gp(y.v); gp(y.o); gp(y.gate); gp(y.up); gp(y.down); }
+    gp(head);
+    fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
+  }
+  static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + (add ? "a" : "w"); }
+  void quant_rows(uint64_t in, uint64_t normw, uint32_t K, uint32_t T, uint64_t mul = 0) {  // -> PQ8 / PD8 / PS16
+    PC p{}; p.a[0] = PQ8; p.a[1] = PD8; p.a[2] = PS16; p.a[4] = in; p.a[5] = normw; p.a[6] = mul; p.u0 = K; p.u1 = T; p.f0 = eps; dispatch("quant_rows", T, p);
+  }
+  void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo) {
+    PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = PS16; p.a[6] = out;
+    p.u0 = m.rows; p.u1 = T; p.u2 = ldo; p.u3 = m.K;
+    dispatch(gk(m, add), (T + GBN - 1) / GBN, p, (m.rows + GBM - 1) / GBM);
+  }
+  void set_state(uint32_t word, const uint32_t* w, uint32_t n) {  // GPU state words (and the host mirror)
+    memcpy(state + word, w, n * 4); CK(cudaMemcpyAsync(dstate + word, state + word, n * 4, cudaMemcpyHostToDevice, stream));
+  }
+  // Tokens at positions p0..p0+T-1 (T <= UB). last: then the LM head + argmax on the last row, so decode steps() continue
+  // from position p0 + T exactly as after feed().
+  void prefill_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
+    set_state(1, &p0, 1); set_state(2 + p0, (const uint32_t*)toks, T);
+    PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; e.u2 = D; dispatch("embed", T, e);
+    const uint64_t kvl = kvbytes();
+    for (uint32_t l = 0; l < NL; l++) {
+      const Layer& y = L[l];
+      quant_rows(PX, y.attn_norm, D, T);
+      gemm(y.q, false, T, PQ, NH * HD); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD);
+      PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
+      r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+      dispatch("qk_rope", NH + 2 * NKV, r, T);
+      if (getenv("OURS_PF_DECATT")) {  // old path (debugging): decode attention over VMAX-row chunks
+        for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
+          uint32_t rows = std::min(VMAX, T - c0);
+          PC a{}; a.a[0] = PQ + (uint64_t)c0 * NH * HD * 4; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart;
+          a.a[5] = PATT + (uint64_t)c0 * NH * HD * 4; a.a[8] = c0; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc;
+          dispatch("attn_split", NKV * SPLITS, a, rows);
+          a.a[0] = a.a[1] = a.a[2] = 0; dispatch("attn_merge", NH, a, rows);  // a0 = 0: no int8 copy (quant_rows below)
+        }
+      } else {
+        PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = T;
+        dispatch("attn_prefill", NKV, a, (T + 15) / 16);
+      }
+      quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D);
+      quant_rows(PX, y.ffn_norm, D, T); gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F);
+      quant_rows(PG, 0, F, T, PU); gemm(y.down, true, T, PX, D);
+    }
+    if (last) {
+      uint32_t pl = p0 + T - 1; set_state(1, &pl, 1);  // argmax records the next token at p0 + T and advances pos
+      quant(PX + (uint64_t)(T - 1) * D * 4, out_norm, D); mv(head, 0, logits_a);
+      PC am{}; am.a[0] = logits_a; am.a[2] = hstate_a; am.u0 = NV; dispatch("argmax", 1, am);
+    }
+  }
+  void prefill(const int32_t* toks, uint32_t n, uint32_t p0, bool last = true) {
+    pf_init();
+    for (uint32_t c = 0; c < n; c += UB) prefill_ub(toks + c, std::min(UB, n - c), p0 + c, last && c + UB >= n);
+    CK(cudaStreamSynchronize(stream));
+  }
+  // Logits of rows r0 .. r0+n-1 (n <= LOGROWS) of the last micro-batch, into host memory: [n][NV].
+  const float* pf_logits(uint32_t r0, uint32_t n) {
+    quant_rows(PX + (uint64_t)r0 * D * 4, out_norm, D, n); gemm(head, false, n, PLOG, NV);
+    CK(cudaMemcpyAsync(pfl, (void*)PLOG, (size_t)n * NV * 4, cudaMemcpyDeviceToHost, stream)); CK(cudaStreamSynchronize(stream));
+    return pfl;
+  }
 
   bool pdl = !getenv("OURS_NO_PDL");
   std::string skip = getenv("OURS_SKIP") ? "," + std::string(getenv("OURS_SKIP")) + "," : "";  // e.g. quant,attn_split (wrong output)
@@ -332,21 +421,39 @@ int main(int argc, char** argv) {
     std::vector<int32_t> toks(n); fread(toks.data(), 4, n, f);
     std::vector<float> ref((size_t)n * nv); fread(ref.data(), 4, ref.size(), f); fclose(f);
     int top1 = 0; double kl_sum = 0, kl_max = 0, maxdiff = 0;
+    // OURS_PREFILL=k: positions 0..k-1 through the batched prefill (logits of its last micro-batch), the rest decode steps
+    int npf = getenv("OURS_PREFILL") ? std::min(n, atoi(getenv("OURS_PREFILL"))) : 0, lb = npf > 0 ? (npf - 1) / Engine::UB * Engine::UB : 0, skipped = 0;
+    if (npf > 0) e.prefill(toks.data(), npf, 0, false);
+    const float* slice = nullptr;
     for (int i = 0; i < n; i++) {
-      e.feed(toks[i], i); const float* o = e.logits_h; const float* r = &ref[(size_t)i * nv];
+      const float* o;
+      if (i < lb) { skipped++; continue; }
+      if (i < npf) { int rr = i - lb; if (rr % Engine::LOGROWS == 0) slice = e.pf_logits(rr, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(rr % Engine::LOGROWS) * e.NV; }
+      else { e.feed(toks[i], i); o = e.logits_h; }
+      const float* r = &ref[(size_t)i * nv];
       int ar = 0, ao = 0; double mr = -1e30, mo = -1e30;
       for (int v = 0; v < nv; v++) { if (r[v] > r[ar]) ar = v; if (o[v] > o[ao]) ao = v; mr = std::max(mr, (double)r[v]); mo = std::max(mo, (double)o[v]); maxdiff = std::max(maxdiff, (double)fabs(r[v] - o[v])); }
       double zr = 0, zo = 0; for (int v = 0; v < nv; v++) { zr += exp(r[v] - mr); zo += exp(o[v] - mo); }
       double kl = 0; for (int v = 0; v < nv; v++) { double lpr = r[v] - mr - log(zr), lpo = o[v] - mo - log(zo); kl += exp(lpr) * (lpr - lpo); }
       kl_sum += kl; kl_max = std::max(kl_max, kl); top1 += ar == ao;
-      if ((int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
+      if (i >= npf && (int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
       if (i < 3 || ar != ao) fprintf(stderr, "pos %d: ref top %d (%.3f) ours %d (%.3f) KL %.5f\n", i, ar, r[ar], ao, o[ao], kl);
     }
+    n -= skipped;
     printf("{\"positions\": %d, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", n, (double)top1 / n, kl_sum / n, kl_max, maxdiff);
+  } else if (cmd == "pp") {  // ours pp <model> <n_prompt> [reps]: prompt processing speed (batched prefill from position 0)
+    uint32_t np = atoi(argv[3]), reps = argc > 4 ? atoi(argv[4]) : 3; if (np + 8 > e.maxctx) die("n_prompt > context (set OURS_CTX)");
+    std::vector<int32_t> toks(np); for (uint32_t i = 0; i < np; i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
+    e.prefill(toks.data(), np, 0);  // warm-up
+    std::vector<double> ts;
+    for (uint32_t r = 0; r < reps; r++) { double t = now(); e.prefill(toks.data(), np, 0); ts.push_back(now() - t); }
+    std::sort(ts.begin(), ts.end()); double dt = ts[ts.size() / 2];
+    printf("{\"n_prompt\": %u, \"seconds\": %.4f, \"tok_s\": %.2f, \"next_token\": %u}\n", np, dt, np / dt, e.state[0]);
   } else if (cmd == "bench") {
     uint32_t np = atoi(argv[3]), ng = atoi(argv[4]);
     if (np + ng + 8 > e.maxctx) die("n_prompt + n_gen > context (set OURS_CTX)");
-    for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);  // context depth np (no batched prefill yet)
+    std::vector<int32_t> pt(np); for (uint32_t i = 0; i < np; i++) pt[i] = 1000 + i;
+    if (np > 1) e.prefill(pt.data(), np, 0); else e.feed(pt[0], 0);  // context depth np before generating
     e.steps(4);
     double t = now(); e.steps(ng); double dt = now() - t;
     printf("{\"n_prompt\": %u, \"n_gen\": %u, \"seconds\": %.4f, \"tok_s\": %.2f, \"final_pos\": %u}\n", np, ng, dt, ng / dt, e.state[1]);
