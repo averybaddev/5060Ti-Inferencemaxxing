@@ -6,8 +6,8 @@ CUDA kernels for the 5060 Ti (Blackwell, sm_120, 8 GB, 36 SMs), CUDA graphs and 
 Baseline: llama.cpp CUDA (build b12845, `b80ec40d0`), its best settings. Plan: [`PLAN.md`](PLAN.md).
 
 Status (Qwen3-4B Q4_K_M): decode and batched prefill work; logits match llama.cpp (top-1 100%, mean KL ~0.0006 over
-72 positions). Decode tg128 125.4 tok/s (llama.cpp 122.5), at depth 4000 105.4 (llama.cpp 100.4). Prefill pp512 7094,
-pp2048 6744 (llama.cpp 7515 / 7235: still behind). Numbers: [`results/BASELINE.md`](results/BASELINE.md).
+72 positions). Decode tg128 125.4 tok/s (llama.cpp 122.5), at depth 4000 105.4 (llama.cpp 100.4). Prefill pp512 7394,
+pp2048 7047 (llama.cpp 7515 / 7235: still behind). Numbers: [`results/BASELINE.md`](results/BASELINE.md).
 
 ## Build and run
 ```

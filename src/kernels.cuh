@@ -813,10 +813,10 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
             if (GEXP == 2) { c[0] = a[0] ^ bf[nt][0]; c[1] = a[1] ^ bf[nt][1]; c[2] = a[2]; c[3] = a[3]; } else mma32(c, a, bf[nt]);  // GEXP 2: no mma (timing only)
             if (GEXP == 1) { for (int e = 0; e < 4; e++) acc[mt][nt][e] += i2f_small(c[e]); continue; }  // GEXP 1: no scaling (timing only)
             const float4 xv = XS[kk][(wn * (BN / 2) + nt * 8) / 2 + tg];  // tokens nt*8 + 2tg, +1: (xd, xs, xd, xs)
-            acc[mt][nt][0] = fmaf(i2f_small(c[0]), wa.x * xv.x, fmaf(-wa.y, xv.y, acc[mt][nt][0]));
-            acc[mt][nt][1] = fmaf(i2f_small(c[1]), wa.x * xv.z, fmaf(-wa.y, xv.w, acc[mt][nt][1]));
-            acc[mt][nt][2] = fmaf(i2f_small(c[2]), wb.x * xv.x, fmaf(-wb.y, xv.y, acc[mt][nt][2]));
-            acc[mt][nt][3] = fmaf(i2f_small(c[3]), wb.x * xv.z, fmaf(-wb.y, xv.w, acc[mt][nt][3]));
+            acc[mt][nt][0] = fmaf(__int2float_rn(c[0]), wa.x * xv.x, fmaf(-wa.y, xv.y, acc[mt][nt][0]));
+            acc[mt][nt][1] = fmaf(__int2float_rn(c[1]), wa.x * xv.z, fmaf(-wa.y, xv.w, acc[mt][nt][1]));
+            acc[mt][nt][2] = fmaf(__int2float_rn(c[2]), wb.x * xv.x, fmaf(-wb.y, xv.y, acc[mt][nt][2]));
+            acc[mt][nt][3] = fmaf(__int2float_rn(c[3]), wb.x * xv.z, fmaf(-wb.y, xv.w, acc[mt][nt][3]));
           }
         }
       }
