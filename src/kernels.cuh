@@ -73,7 +73,15 @@ constexpr int QW = 32, QMAXG = 576 / QW;  // warps; groups of 32 per warp: K <= 
 __global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t K = pc.u0, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
+  float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
+  if (pc.u2) {  // u2 split-K partials of the GEMM that wrote X (at a8, [u2][T][K]): X += them first
+    for (uint32_t i = threadIdx.x * 4; i < K; i += 1024) {
+      float4 v = *(float4*)(X + i);
+      for (uint32_t z = 0; z < pc.u2; z++) { float4 p = *(const float4*)(ptr<float>(pc.a[8]) + ((size_t)z * pc.u1 + y) * K + i); v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w; }
+      *(float4*)(X + i) = v;
+    }
+    __syncthreads();
+  }
   __shared__ float red[32];
   float v[QMAXG], ss = 0;  // one read of the input, kept in registers through the norm
 #pragma unroll
@@ -95,7 +103,15 @@ __global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
 __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t K = pc.u0, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, y = blockIdx.x;
-  const float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
+  float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
+  if (pc.u2) {  // u2 split-K partials of the GEMM that wrote X (at a8, [u2][T][K]): X += them first
+    for (uint32_t i = threadIdx.x * 4; i < K; i += 1024) {
+      float4 v = *(float4*)(X + i);
+      for (uint32_t z = 0; z < pc.u2; z++) { float4 p = *(const float4*)(ptr<float>(pc.a[8]) + ((size_t)z * pc.u1 + y) * K + i); v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w; }
+      *(float4*)(X + i) = v;
+    }
+    __syncthreads();
+  }
   const float* U = pc.a[6] ? ptr<float>(pc.a[6]) + (size_t)y * K : nullptr;
   __shared__ float red[8];
   float sc = 1.f;
@@ -714,11 +730,13 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
   float acc[2][NT][4];
 #pragma unroll
   for (int i = 0; i < 2; i++) for (int j = 0; j < NT; j++) for (int k = 0; k < 4; k++) acc[i][j][k] = 0;
-  const uint32_t NS = K / GKS;
-  issue(0, 0);
-  for (uint32_t st = 0; st < NS; st++) {
-    const int b = st & 1;
-    if (st + 1 < NS) { issue(st + 1, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
+  // split K (gridDim.z > 1): z covers steps s0 .. s1-1; z = 0 writes / adds to a6, z > 0 its own partial at a8 (summed by
+  // k_quant_rows), so the result is deterministic
+  const uint32_t NS = K / GKS, s0 = blockIdx.z * NS / gridDim.z, s1 = (blockIdx.z + 1) * NS / gridDim.z;
+  issue(s0, 0);
+  for (uint32_t st = s0; st < s1; st++) {
+    const int b = (st - s0) & 1;
+    if (st + 1 < s1) { issue(st + 1, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
     __syncthreads();
     uint8_t* W = stage(b); uint8_t* H = W + GBM * Q4S; uint8_t* X = H + GBM * 16; float* XD = (float*)(X + BN * Q4XS); float* XSUM = XD + BN * 4;
     {  // scales of this step: rows (2 per thread), tokens (1 per thread)
@@ -774,7 +792,8 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
     }
     __syncthreads();  // buffer b is refilled by the next step's issue
   }
-  float* O = ptr<float>(pc.a[6]);
+  const bool add = ADD && blockIdx.z == 0;
+  float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
 #pragma unroll
   for (int mt = 0; mt < 2; mt++)
 #pragma unroll
@@ -782,6 +801,130 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
 #pragma unroll
       for (int e = 0; e < 4; e++) {
         uint32_t r = m0 + wm * 32 + mt * 16 + g + (e >> 1) * 8, t = n0 + wn * (BN / 2) + nt * 8 + tg * 2 + (e & 1);
-        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = ADD ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
+        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = add ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
+      }
+}
+
+// ---- prefill GEMM v2 for Q6_K (same structure as k_gemm_q4k) ----
+// Per K step of 128 (half n of a Q6_K block): shared W = the row's two raw 48-byte units (ql lo | ql hi | qh) [128][96 B]
+// (+16 pad), the block's 16 int8 scales [128][16], d per row. A fragments (m16n8k16, 16 positions = one unit lh, group g)
+// are built from ldmatrix'd raw words: nibble | 2 high bits, minus 32. The two 16-halves of a 32-position activation block
+// share its x scale, so they are combined in integers (c0 * sc0 + c1 * sc1) before one conversion (as llama.cpp does);
+// d is applied once per step.
+constexpr int Q6S = 112;  // row stride (bytes)
+template <int BN> __host__ __device__ constexpr int q6stage() { return GBM * Q6S + GBM * 16 + BN * Q4XS + BN * 4 * 4; }
+__device__ __forceinline__ uint32_t q6byte4(uint32_t src, uint32_t hb, int g) {  // 4 weights of group g as int8 (q - 32)
+  uint32_t q = ((g < 2 ? src : src >> 4) & 0x0F0F0F0F) | (((hb >> (2 * g)) & 0x03030303) << 4);
+  uint32_t m = q ^ 0x20202020, sg = m & 0x20202020; return m | (sg << 1) | (sg << 2);
+}
+__device__ __forceinline__ void ldsm2(uint32_t* r, const void* smem) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"((uint32_t)__cvta_generic_to_shared(smem)));
+}
+template <bool ADD, int BN, int MINB>
+__global__ void __launch_bounds__(256, MINB) k_gemm_q6k(PC pc) {
+  constexpr int NT = BN / 16, STG = q6stage<BN>();
+  pdl_trigger(); pdl_wait();
+  extern __shared__ __align__(16) uint8_t gsm[];
+  __shared__ float DA[2][GBM];
+  __shared__ float XDs[4][BN];  // x scale per 32, [kk][token]
+  const uint32_t rows = pc.u0, T = pc.u1, ldo = pc.u2, K = pc.u3, NB = K / 256, tid = threadIdx.x;
+  const uint32_t m0 = blockIdx.y * GBM, n0 = blockIdx.x * BN;
+  const int lane = tid & 31, warp = tid >> 5, wm = warp & 3, wn = warp >> 2, g = lane >> 2, tg = lane & 3;
+  auto stage = [&](int b) { return gsm + b * STG; };
+  float dreg = 0;
+  auto issue = [&](uint32_t st, int b) {
+    uint8_t* W = stage(b); uint8_t* S = W + GBM * Q6S; uint8_t* X = S + GBM * 16; float* XD = (float*)(X + BN * Q4XS);
+    for (uint32_t e = tid; e < GBM * 6; e += 256) {  // 128 rows x 6 pieces (2 units x 3) of 16 B
+      uint32_t r = e / 6, w = e % 6; size_t blk = (size_t)min(m0 + r, rows - 1) * NB + st / 2;
+      cp16(W + r * Q6S + 16 * w, ptr<const uint4>(pc.a[0]) + (blk * 4 + 2 * (st % 2)) * 3 + w);
+    }
+    if (tid < GBM) {
+      size_t blk = (size_t)min(m0 + tid, rows - 1) * NB + st / 2;
+      cp16(S + tid * 16, ptr<const uint4>(pc.a[1]) + blk); dreg = h2f(ptr<const uint16_t>(pc.a[2])[blk]);
+    }
+#pragma unroll
+    for (int t = 0; t < BN / 32; t++) {
+      uint32_t e = tid + 256 * t, c = e / 8, i = e % 8, tk = min(n0 + c, T - 1);
+      cp16(X + c * Q4XS + 16 * i, ptr<const uint4>(pc.a[3]) + (size_t)tk * (K / 16) + st * 8 + i);
+    }
+    for (uint32_t c = tid; c < BN; c += 256) { uint32_t tk = min(n0 + c, T - 1); cp16(XD + c * 4, ptr<const float>(pc.a[4]) + (size_t)tk * (K / 32) + st * 4); }
+    asm volatile("cp.async.commit_group;");
+  };
+  float acc[2][NT][4];
+#pragma unroll
+  for (int i = 0; i < 2; i++) for (int j = 0; j < NT; j++) for (int k = 0; k < 4; k++) acc[i][j][k] = 0;
+  // split K (gridDim.z > 1): z covers steps s0 .. s1-1; z = 0 writes / adds to a6, z > 0 its own partial at a8 (summed by
+  // k_quant_rows), so the result is deterministic
+  const uint32_t NS = K / GKS, s0 = blockIdx.z * NS / gridDim.z, s1 = (blockIdx.z + 1) * NS / gridDim.z;
+  issue(s0, 0);
+  for (uint32_t st = s0; st < s1; st++) {
+    const int b = (st - s0) & 1;
+    if (tid < GBM) DA[b][tid] = dreg;  // d of this step's rows (loaded by issue)
+    if (st + 1 < s1) { issue(st + 1, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+    uint8_t* W = stage(b); uint8_t* S = W + GBM * Q6S; uint8_t* X = S + GBM * 16; float* XD = (float*)(X + BN * Q4XS);
+    for (uint32_t i = tid; i < 4 * BN; i += 256) XDs[i / BN][i % BN] = XD[(i % BN) * 4 + i / BN];
+    __syncthreads();
+    const uint32_t n = st % 2;
+    // A fragments of both m-tiles for all 4 groups x 2 halves stay in registers; n-tiles are the outer loop
+    uint32_t a[2][4][2][2];  // [mt][gg][lh][row g / g+8]
+    uint2 scr[2][2];         // [mt][row g / g+8]: this half's 8 scales
+    float da[2][2];
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+      const int mi = lane >> 3, rr = lane & 7, r0 = wm * 32 + mt * 16;
+#pragma unroll
+      for (int lh = 0; lh < 2; lh++) {
+        uint32_t ra[4], rc[2];
+        ldsm4(ra, W + (r0 + (mi & 1) * 8 + rr) * Q6S + lh * 48 + (mi >> 1) * 16);
+        ldsm2(rc, W + (r0 + (mi & 1) * 8 + rr) * Q6S + lh * 48 + 32);
+#pragma unroll
+        for (int gg = 0; gg < 4; gg++) {
+          const int src = (gg & 1) ? 2 : 0;  // odd groups: second 16 bytes of ql (matrices 2, 3)
+          a[mt][gg][lh][0] = q6byte4(ra[src], rc[0], gg); a[mt][gg][lh][1] = q6byte4(ra[src + 1], rc[1], gg);
+        }
+      }
+      scr[mt][0] = *(const uint2*)(S + (r0 + g) * 16 + 8 * n); scr[mt][1] = *(const uint2*)(S + (r0 + g + 8) * 16 + 8 * n);
+      da[mt][0] = DA[b][r0 + g]; da[mt][1] = DA[b][r0 + g + 8];
+    }
+    auto sc = [&](uint2 v, int j) { return (int)(int8_t)((j < 4 ? v.x : v.y) >> (8 * (j & 3))); };
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+      uint32_t bf[2][4];  // [lh][gg]
+      const int mi = lane >> 3, rr = lane & 7, tb = wn * (BN / 2) + nt * 8;
+#pragma unroll
+      for (int lh = 0; lh < 2; lh++) ldsm4(bf[lh], X + (tb + rr) * Q4XS + 32 * mi + 16 * lh);
+      float2 xs[4];
+#pragma unroll
+      for (int gg = 0; gg < 4; gg++) xs[gg] = *(const float2*)&XDs[gg][tb + tg * 2];
+#pragma unroll
+      for (int mt = 0; mt < 2; mt++) {
+        float t[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int gg = 0; gg < 4; gg++) {
+          int c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
+          mma16(c0, a[mt][gg][0], bf[0][gg]); mma16(c1, a[mt][gg][1], bf[1][gg]);
+          const int s00 = sc(scr[mt][0], 2 * gg), s01 = sc(scr[mt][0], 2 * gg + 1), s10 = sc(scr[mt][1], 2 * gg), s11 = sc(scr[mt][1], 2 * gg + 1);
+          t[0] += __int2float_rn(c0[0] * s00 + c1[0] * s01) * xs[gg].x;
+          t[1] += __int2float_rn(c0[1] * s00 + c1[1] * s01) * xs[gg].y;
+          t[2] += __int2float_rn(c0[2] * s10 + c1[2] * s11) * xs[gg].x;
+          t[3] += __int2float_rn(c0[3] * s10 + c1[3] * s11) * xs[gg].y;
+        }
+        acc[mt][nt][0] += da[mt][0] * t[0]; acc[mt][nt][1] += da[mt][0] * t[1];
+        acc[mt][nt][2] += da[mt][1] * t[2]; acc[mt][nt][3] += da[mt][1] * t[3];
+      }
+    }
+    __syncthreads();
+  }
+  const bool add = ADD && blockIdx.z == 0;
+  float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
+#pragma unroll
+  for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        uint32_t r = m0 + wm * 32 + mt * 16 + g + (e >> 1) * 8, t = n0 + wn * (BN / 2) + nt * 8 + tg * 2 + (e & 1);
+        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = add ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
       }
 }

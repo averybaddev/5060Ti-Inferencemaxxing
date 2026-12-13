@@ -270,6 +270,11 @@ struct Engine {
           else reg(k, add ? (const void*)k_gemm_q4k<true, 64, 2> : (const void*)k_gemm_q4k<false, 64, 2>, 256, 2 * q4stage<64>());
           continue;
         }
+        if (m.type == GGML_Q6_K && !getenv("OURS_GEMM1")) {
+          if (gbn == 128) reg(k, add ? (const void*)k_gemm_q6k<true, 128, 1> : (const void*)k_gemm_q6k<false, 128, 1>, 256, 2 * q6stage<128>());
+          else reg(k, add ? (const void*)k_gemm_q6k<true, 64, 2> : (const void*)k_gemm_q6k<false, 64, 2>, 256, 2 * q6stage<64>());
+          continue;
+        }
         const void* f = m.type == GGML_Q6_K ? (add ? (const void*)k_gemm<GGML_Q6_K, true> : (const void*)k_gemm<GGML_Q6_K, false>)
                                             : (add ? (const void*)k_gemm<GGML_Q4_K, true> : (const void*)k_gemm<GGML_Q4_K, false>);
         reg(k, f, 256, GSMEM);
@@ -280,15 +285,21 @@ struct Engine {
     fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + (add ? "a" : "w"); }
+  uint32_t pend = 0;  // split-K partials (in PG) that the next quant_rows adds into its input
   void quant_rows(uint64_t in, uint64_t normw, uint32_t K, uint32_t T, uint64_t mul = 0) {  // -> PQ8 / PD8 / PS16
-    PC p{}; p.a[0] = PQ8; p.a[1] = PD8; p.a[2] = PS16; p.a[3] = PS32; p.a[4] = in; p.a[5] = normw; p.a[6] = mul; p.u0 = K; p.u1 = T; p.f0 = eps; dispatch("quant_rows", T, p);
+    PC p{}; p.a[0] = PQ8; p.a[1] = PD8; p.a[2] = PS16; p.a[3] = PS32; p.a[4] = in; p.a[5] = normw; p.a[6] = mul; p.a[8] = PG; p.u0 = K; p.u1 = T; p.u2 = pend; p.f0 = eps;
+    pend = 0; dispatch("quant_rows", T, p);
   }
   uint32_t gbn = getenv("OURS_GBN") ? atoi(getenv("OURS_GBN")) : 128;  // Q4_K GEMM tokens per block (64 or 128)
-  void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo) {
+  uint32_t ksplit = getenv("OURS_KSPLIT") ? atoi(getenv("OURS_KSPLIT")) : 3;
+  // split: K is cut in `split` parts (v2 kernels, add only); the parts beyond the first go to PG for the next quant_rows
+  void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo, uint32_t split = 1) {
     PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = m.type == GGML_Q4_K && !getenv("OURS_GEMM1") ? PS32 : PS16; p.a[6] = out;
     p.u0 = m.rows; p.u1 = T; p.u2 = ldo; p.u3 = m.K;
-    uint32_t bn = m.type == GGML_Q4_K && !getenv("OURS_GEMM1") ? gbn : GBN;
-    dispatch(gk(m, add), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM);
+    uint32_t bn = !getenv("OURS_GEMM1") ? gbn : GBN;
+    if (split > 1 && (getenv("OURS_GEMM1") || !add || (m.type != GGML_Q4_K && m.type != GGML_Q6_K) || (uint64_t)(split - 1) * T * ldo > (uint64_t)UB * F)) split = 1;
+    p.a[8] = PG; pend = split - 1;
+    dispatch(gk(m, add), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM, split);
   }
   void set_state(uint32_t word, const uint32_t* w, uint32_t n) {  // GPU state words (and the host mirror)
     memcpy(state + word, w, n * 4); CK(cudaMemcpyAsync(dstate + word, state + word, n * 4, cudaMemcpyHostToDevice, stream));
@@ -318,9 +329,9 @@ struct Engine {
         PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = T;
         dispatch("attn_prefill", NKV, a, (T + 15) / 16);
       }
-      quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D);
+      quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D, ksplit);
       quant_rows(PX, y.ffn_norm, D, T); gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F);
-      quant_rows(PG, 0, F, T, PU); gemm(y.down, true, T, PX, D);
+      quant_rows(PG, 0, F, T, PU); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1);  // the last layer's sum has no quant_rows after it
     }
     if (last) {
       uint32_t pl = p0 + T - 1; set_state(1, &pl, 1);  // argmax records the next token at p0 + T and advances pos
@@ -342,12 +353,12 @@ struct Engine {
 
   bool pdl = !getenv("OURS_NO_PDL");
   std::string skip = getenv("OURS_SKIP") ? "," + std::string(getenv("OURS_SKIP")) + "," : "";  // e.g. quant,attn_split (wrong output)
-  void dispatch(const std::string& n, uint32_t groups, PC pc, uint32_t gy = 1) {
+  void dispatch(const std::string& n, uint32_t groups, PC pc, uint32_t gy = 1, uint32_t gz = 1) {
     auto it = P.find(n); if (it == P.end()) die(("no kernel " + n).c_str());
     for (size_t a = 1, b; a < skip.size() && (b = skip.find(',', a)) != std::string::npos; a = b + 1)  // timing experiments only
       if (b > a && n.compare(0, b - a, skip, a, b - a) == 0) return;
     const Kern& k = it->second; pc.a[7] = state_a;
-    cudaLaunchConfig_t cfg{}; cfg.gridDim = dim3(groups, gy); cfg.blockDim = k.block; cfg.dynamicSmemBytes = k.smem; cfg.stream = stream;
+    cudaLaunchConfig_t cfg{}; cfg.gridDim = dim3(groups, gy, gz); cfg.blockDim = k.block; cfg.dynamicSmemBytes = k.smem; cfg.stream = stream;
     cudaLaunchAttribute at[1]; at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[0].val.programmaticStreamSerializationAllowed = pdl;
     cfg.attrs = at; cfg.numAttrs = 1;
     void* args[] = {&pc};
