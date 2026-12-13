@@ -1,46 +1,35 @@
 # Results (2026-12-13)
 
-Summary, RTX 5060 Ti vs llama.cpp CUDA (b12845, best settings), same GGUF files, logits checked against llama.cpp:
-- Q4_K / Q6_K models (Qwen3-4B, Qwen3Guard-4B, Llama-3.2-3B, Shieldstral-3B, Qwen3-0.6B): decode -2% to +20%,
-  prompt processing 98% to +21%; long context decode +5% (f16 KV) / +12% (int8 KV).
-- Speculative decoding (n-gram, draft model, adaptive length up to 31 tokens, exact sampled acceptance):
-  code editing 1390 tok/s vs 694, summarizing 238 vs 162, story 130 vs 120 (Qwen3-4B).
-- Q3_K / Q1_0 / Q2_0 (Qwen3-8B, Bonsai-8B, Ternary-Bonsai-8B): correct, but 5-7% behind in decode and 17-29% in
-  prompt processing (they use the simpler unpacking GEMM).
-- Qwen3.5 (hybrid Gated DeltaNet), Qwen3.5-0.8B: decode 515 vs 411 tok/s, pp512 23025 vs 23837, n-gram speculative
-  code_edit 1539 vs 636.
-- OpenAI-compatible server (`ours-server`, chat prompts rendered with llama.cpp's Jinja templates as llama-server does).
-  Not done: dedicated low-bit GEMMs.
+Summary: faster than llama.cpp CUDA in decode on 8 of 9 models (+1% to +31%; Qwen3-8B Q3_K -6%), prompt processing
+97-100% on the Q4_K models and ahead on Q6_K / Q1_0 / Q2_0; speculative decoding 2-4x llama.cpp's best mode on code
+editing; OpenAI-compatible server. Details below.
 
-RTX 5060 Ti 8 GB, 198 W, stock clocks, CUDA 13.3. llama.cpp CUDA b12845 (`llama-bench -ngl 99 -fa 1`, 3 runs) vs
-ours (`build/ours pp <m> 512`, median of 3; `build/ours bench <m> 1 128`). Same GGUF files, greedy, f16 KV.
+RTX 5060 Ti 8 GB, 198 W, LACT settings as found (see Step 7), CUDA 13.3. llama.cpp CUDA b12845 (`llama-bench -ngl 99
+-fa 1`) vs ours (`build/ours pp <m> 512`, median of 3; `build/ours bench <m> 1 128`). Same GGUF files, greedy, f16 KV.
+Every model's logits are checked against llama.cpp (decode, prefill and verify passes; table under Quality).
 
 | Model | pp512 llama.cpp | pp512 ours | tg128 llama.cpp | tg128 ours |
 |---|---|---|---|---|
-| Qwen3-4B-Instruct-2507 Q4_K_M | 7515 | 7394 (98%) | 122.5 | **125.4** (+2%) |
-| Qwen3Guard-Gen-4B Q4_K_M | 7530 | 7434 (99%) | 122.5 | **125.4** (+2%) |
-| Llama-3.2-3B-Instruct Q4_K_M | 9502 | 9385 (99%) | 160.5 | 156.9 (-2%) |
-| Shieldstral-1.0-3B Q4_K_M (mistral3, YaRN) | 9032 | **9095** (+1%) | 146.3 | **149.0** (+2%) |
-| Qwen3-0.6B Q6_K | 27927 | **33739** (+21%) | 438.0 | **527.2** (+20%) |
+| Qwen3-4B-Instruct-2507 Q4_K_M | 7515 | 7365 (98%) | 122.5 | **128.7** (+5%) |
+| Qwen3Guard-Gen-4B Q4_K_M | 7530 | 7380 (98%) | 122.5 | **129.1** (+5%) |
+| Llama-3.2-3B-Instruct Q4_K_M | 9502 | 9313 (98%) | 160.5 | **161.7** (+1%) |
+| Shieldstral-1.0-3B Q4_K_M (mistral3, YaRN) | 9032 | 9012 (100%) | 146.3 | **152.9** (+5%) |
+| Qwen3-0.6B Q6_K | 27927 | **33716** (+21%) | 438.0 | **547.2** (+25%) |
+| Qwen3.5-0.8B Q4_K_M (hybrid DeltaNet) | 23837 | 23063 (97%) | 411.4 | **540.8** (+31%) |
+| Qwen3-8B Q3_K_S | 3531 | 3489 (99%) | 95.5 | 90.0 (94%) |
+| Bonsai-8B Q1_0 | 4891 | **5803** (+19%) | 230.4 | **236.0** (+2%) |
+| Ternary-Bonsai-8B Q2_0 | 4915 | **4993** (+2%) | 151.4 | **152.7** (+1%) |
 
 Longer contexts, Qwen3-4B: pp2048 7047 (llama.cpp 7235), pp4000 6358; decode at depth 4000: 105.4 (llama.cpp 100.4),
 with int8 KV 113 (llama.cpp q8_0 KV 100.8).
-
-Other formats (`OURS_CTX=2048`):
-
-| Model | pp512 llama.cpp | pp512 ours | tg128 llama.cpp | tg128 ours | mean KL (decode / prefill) |
-|---|---|---|---|---|---|
-| Qwen3-8B Q3_K_S | 3531 | 2928 (83%) | 95.5 | 88.5 (93%) | 0.0008 / 0.0009 |
-| Bonsai-8B Q1_0 | 4891 | 3488 (71%) | 230.4 | 215 (93%) | 0.0001 / 0.0001 |
-| Ternary-Bonsai-8B Q2_0 | 4915 | 4047 (82%) | 151.4 | 143 (95%) | 0.0001 / 0.0001 |
 
 Qwen3.5-0.8B Q4_K_M (hybrid: 18 Gated DeltaNet + 6 gated attention layers), mean KL vs llama.cpp 0.0006 (decode),
 0.0006 (prefill), 0.0006 (verify passes + state replay), 0.0007 (int8 KV):
 
 | | llama.cpp | ours |
 |---|---|---|
-| tg128 | 411.4 | 515.3 |
-| pp512 / pp2048 | 23837 / - | 23025 / 19258 |
+| tg128 | 411.4 | 540.8 |
+| pp512 / pp2048 | 23837 / - | 23063 / 19258 |
 | code_edit plain / best spec | 376 / 636 (ngram-mod) | 510 / 1539 (n-gram) |
 | summarize, story (ours n-gram) | | 1042, 560 |
 
@@ -53,6 +42,10 @@ the first 72 positions through the batched prefill (`OURS_PREFILL=72`):
 | Qwen3-4B Q4_K_M | 100% | 0.00058 / 0.00051 |
 | Qwen3Guard-Gen-4B | 98.6% / 97.2% | 0.00087 / 0.00079 |
 | Llama-3.2-3B | 100% / 98.6% | 0.00018 / 0.00022 |
+| Qwen3-8B Q3_K_S | 100% | 0.0012 / 0.0008 (one sensitive position; 0.0008 / 0.0009 before the multi-block quantizer) |
+| Bonsai-8B Q1_0 | 98.6% | 0.00012 / 0.00010 |
+| Ternary-Bonsai-8B Q2_0 | 100% | 0.00013 / 0.00018 |
+| Qwen3.5-0.8B | 98.7% | 0.00063 / 0.00063 (verify + state replay: 0.00063) |
 | Shieldstral-1.0-3B | 98.6% | 0.0029 / 0.0018 (one near-tie; the RX 6400 engine shows the same position) |
 | Qwen3-0.6B Q6_K | 95.5% / 97.0% | 0.0018 / 0.0018 (same as the RX 6400 engine: 0.0020) |
 

@@ -5,10 +5,10 @@ RX 6400: same model logic (GGUF loader, lossless weight repacking, speculative d
 CUDA kernels for the 5060 Ti (Blackwell, sm_120, 8 GB, 36 SMs), CUDA graphs and programmatic dependent launch.
 Baseline: llama.cpp CUDA (build b12845, `b80ec40d0`), its best settings. Plan: [`PLAN.md`](PLAN.md).
 
-Status (Qwen3-4B Q4_K_M): decode and batched prefill work; logits match llama.cpp (top-1 100%, mean KL ~0.0006 over
-72 positions). Decode tg128 125.4 tok/s (llama.cpp 122.5), at depth 4000 105.4 (llama.cpp 100.4). Prefill pp512 7394,
-pp2048 7047 (llama.cpp 7515 / 7235: still behind). Also checked on Qwen3Guard-4B, Llama-3.2-3B,
-Shieldstral-3B (mistral3), Qwen3-0.6B, Qwen3.5-0.8B (hybrid DeltaNet), Qwen3-8B Q3_K, Bonsai Q1_0 / Q2_0: [`results/RESULTS.md`](results/RESULTS.md); baseline: [`results/BASELINE.md`](results/BASELINE.md).
+Status: decode faster than llama.cpp CUDA on 8 of 9 test models (Qwen3, Llama 3.2, Mistral 3, Qwen3.5 hybrid DeltaNet;
+Q4_K / Q6_K / Q3_K / Q1_0 / Q2_0), prompt processing at 97-100% or ahead, speculative decoding (n-gram + draft model)
+2-4x llama.cpp's best on code editing, OpenAI-compatible server. Logits checked against llama.cpp on every path.
+Numbers: [`results/RESULTS.md`](results/RESULTS.md); baseline: [`results/BASELINE.md`](results/BASELINE.md); plan: [`PLAN.md`](PLAN.md).
 
 ## Build and run
 ```
