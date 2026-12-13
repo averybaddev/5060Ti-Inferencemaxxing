@@ -55,3 +55,7 @@ previous identical output). Draft model: Qwen3-0.6B Q6_K. Ours: up to 31 draft t
 
 Verify pass: up to 4 tokens through batched dp4a matvecs (9.4 ms for 2 vs 8.1 for a decode step), more through the
 tensor-core prefill path with 32-token tiles (~12 ms for 8 to 32 tokens). Checked with `check OURS_VERIFY=k`.
+
+Sampled (temperature 0.7, top-p 0.9, seed 1), tok/s, ours plain / ngram / draft / ngram+draft: code_edit 117 / 1093 /
+241 / 1152, summarize 121 / 223 / 169 / 220, story 115 / 115 / 117 / 116. `build/ours samptest`: the accept/reject
+rule reproduces the sampler's distribution (worst deviation 0.0013 over 400k draws).

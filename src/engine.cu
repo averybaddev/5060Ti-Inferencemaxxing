@@ -673,7 +673,25 @@ struct Generator {
   }
 };
 
+// ours samptest: the speculative accept/reject rule reproduces the sampler's distribution (no GPU, no model).
+static int samptest() {
+  const uint32_t NV = 50; std::vector<float> lo(NV); std::mt19937 g(7);
+  for (auto& v : lo) v = std::normal_distribution<float>(0, 0.7f)(g);
+  Sampler s(1.0f, 0.9f, 20, 3); s.dist(lo.data(), NV);
+  std::vector<double> p(NV, 0), cnt(NV, 0); for (auto& c : s.cand) p[c.second] = c.first;
+  const int N = 400000; int32_t drafts[3] = {s.cand[0].second, s.cand.back().second, (int32_t)NV};  // likely, unlikely, outside the kept set
+  double worst = 0;
+  for (int32_t x : drafts) {
+    std::fill(cnt.begin(), cnt.end(), 0);
+    for (int i = 0; i < N; i++) cnt[s.uni() < s.prob(x) ? x : s.draw(x)]++;
+    for (uint32_t v = 0; v < NV; v++) worst = std::max(worst, fabs(cnt[v] / N - p[v]));
+  }
+  printf("samptest: kept %zu tokens, worst |empirical - p| = %.4f\n", s.cand.size(), worst);
+  return worst < 0.005 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "samptest") return samptest();
   if (argc < 4) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen>");
   std::string cmd = argv[1];
   CK(cudaSetDevice(0)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0)); nsm = pr.multiProcessorCount;
