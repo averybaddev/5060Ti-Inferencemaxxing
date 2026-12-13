@@ -723,7 +723,10 @@ __device__ __forceinline__ float i2f_small(int c) { return __int_as_float(0x4B40
 __device__ __forceinline__ void cp16(void* smem, const void* g) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t)__cvta_generic_to_shared(smem)), "l"(g));
 }
-template <bool ADD, int BN, int MINB>
+// GLU: fused gate + up for the FFN. Block rows 0..63 = gate rows by*64.., 64..127 = the same up rows (a2 up qs, a8 up
+// headers, u0 = F); the epilogue computes silu(gate) * up and quantizes it for the down GEMM like k_quant_rows (per 32
+// of F): a6 x8 [T][F], then at a6 + 32 u2 bytes xd [T][F/32], then x32 = d * sum (u2 = UB * F / 32 floats).
+template <bool ADD, int BN, int MINB, bool GLU = false>
 __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
   constexpr int NT = BN / 16, Q4STAGE = q4stage<BN>();  // n-tiles per warp (2 warps across the tokens)
   pdl_trigger(); pdl_wait();
@@ -734,14 +737,15 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
   const uint32_t m0 = blockIdx.y * GBM, n0 = blockIdx.x * BN;
   const int lane = tid & 31, warp = tid >> 5, wm = warp & 3, wn = warp >> 2, g = lane >> 2, tg = lane & 3;
   auto stage = [&](int b) { return gsm + b * Q4STAGE; };
+  auto srow = [&](uint32_t r) { return GLU ? blockIdx.y * 64 + (r & 63) : m0 + r; };  // source row of tile row r
   auto issue = [&](uint32_t st, int b) {  // cp.async this step's tiles into buffer b
     uint8_t* W = stage(b); uint8_t* H = W + GBM * Q4S; uint8_t* X = H + GBM * 16; float* XD = (float*)(X + BN * Q4XS); float* XSUM = XD + BN * 4;
 #pragma unroll
     for (int t = 0; t < 2; t++) {  // weights: 128 rows x 4 pieces of 16 B
-      uint32_t e = tid + 256 * t, r = e / 4, w = e % 4; size_t blk = (size_t)min(m0 + r, rows - 1) * NB + st / 2;
-      cp16(W + r * Q4S + 16 * w, ptr<const uint4>(pc.a[0]) + blk * 8 + 4 * (st % 2) + w);
+      uint32_t e = tid + 256 * t, r = e / 4, w = e % 4; size_t blk = (size_t)min(srow(r), rows - 1) * NB + st / 2;
+      cp16(W + r * Q4S + 16 * w, ptr<const uint4>(GLU && r >= 64 ? pc.a[2] : pc.a[0]) + blk * 8 + 4 * (st % 2) + w);
     }
-    if (tid < GBM) cp16(H + tid * 16, ptr<const uint4>(pc.a[1]) + (size_t)min(m0 + tid, rows - 1) * NB + st / 2);
+    if (tid < GBM) cp16(H + tid * 16, ptr<const uint4>(GLU && tid >= 64 ? pc.a[8] : pc.a[1]) + (size_t)min(srow(tid), rows - 1) * NB + st / 2);
 #pragma unroll
     for (int t = 0; t < BN / 32; t++) {  // x: BN tokens x 8 pieces
       uint32_t e = tid + 256 * t, c = e / 8, i = e % 8, tk = min(n0 + c, T - 1);
@@ -818,6 +822,40 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
       }
     }
     __syncthreads();  // buffer b is refilled by the next step's issue
+  }
+  if (GLU) {
+    static_assert(2 * q4stage<BN>() >= GBM * (BN + 8) * 4, "GLU epilogue tile does not fit the pipeline buffers");
+    float* Sx = (float*)gsm;  // [128 rows][BN + 8 tokens]; the loop ended with __syncthreads
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+      for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+        for (int h = 0; h < 2; h++)
+          *(float2*)&Sx[(wm * 32 + mt * 16 + g + 8 * h) * (BN + 8) + wn * (BN / 2) + nt * 8 + tg * 2] = make_float2(acc[mt][nt][2 * h], acc[mt][nt][2 * h + 1]);
+    __syncthreads();
+    int8_t* x8 = ptr<int8_t>(pc.a[6]); float* xd = (float*)(x8 + (size_t)pc.u2 * 32); float* x32 = xd + pc.u2;
+    for (uint32_t task = tid; task < 2 * BN; task += 256) {
+      const uint32_t c = task % BN, gi = task / BN, t = n0 + c;
+      if (t >= T) continue;
+      float v[32], amax = 0;
+#pragma unroll
+      for (int j = 0; j < 32; j++) {
+        const float gv = Sx[(gi * 32 + j) * (BN + 8) + c], uv = Sx[(64 + gi * 32 + j) * (BN + 8) + c];
+        v[j] = gv / (1.f + expf(-gv)) * uv; amax = fmaxf(amax, fabsf(v[j]));
+      }
+      const float d = amax / 127.f, id = d > 0 ? 1.f / d : 0.f;
+      uint32_t w[8]; int sum = 0;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        int q0 = __float2int_rn(v[4 * j] * id), q1 = __float2int_rn(v[4 * j + 1] * id), q2 = __float2int_rn(v[4 * j + 2] * id), q3 = __float2int_rn(v[4 * j + 3] * id);
+        sum += q0 + q1 + q2 + q3; w[j] = (q0 & 0xFF) | (q1 & 0xFF) << 8 | (q2 & 0xFF) << 16 | (uint32_t)(q3 & 0xFF) << 24;
+      }
+      const size_t o = (size_t)t * rows + blockIdx.y * 64 + gi * 32;  // rows = F
+      *(uint4*)(x8 + o) = make_uint4(w[0], w[1], w[2], w[3]); *(uint4*)(x8 + o + 16) = make_uint4(w[4], w[5], w[6], w[7]);
+      xd[o / 32] = d; x32[o / 32] = d * (float)sum;
+    }
+    return;
   }
   const bool add = ADD && blockIdx.z == 0;
   float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);

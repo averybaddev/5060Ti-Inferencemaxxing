@@ -251,7 +251,7 @@ struct Engine {
 
   // ---- Prefill: the prompt in micro-batches of up to UB tokens, tensor-core GEMMs ----
   static constexpr uint32_t UB = 512, VMAX = 64, LOGROWS = 64;  // VMAX: attention rows per launch (partials buffer)
-  uint8_t* pf = nullptr; uint64_t PX, PQ8, PD8, PS16, PS32, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
+  uint8_t* pf = nullptr; uint64_t PGLU = 0; bool glu = false; uint64_t PX, PQ8, PD8, PS16, PS32, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
   static constexpr size_t GSMEM = (size_t)(GBM + GBN) * GRS + (GBM * 8 + GBN * 8) * 4;
   void pf_init() {
     if (pf) return;
@@ -259,8 +259,9 @@ struct Engine {
     size_t n = 0; std::vector<size_t> o; auto sz = [&](size_t b) { o.push_back(n); n += (b + 255) / 256 * 256; };
     sz((size_t)UB * D * 4); sz((size_t)UB * Kmax); sz((size_t)UB * Kmax / 32 * 4); sz((size_t)UB * Kmax / 16 * 4); sz((size_t)UB * NH * HD * 4);
     sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NH * HD * 4); sz((size_t)UB * F * 4); sz((size_t)UB * F * 4); sz((size_t)LOGROWS * NV * 4); sz((size_t)UB * Kmax / 32 * 4);
+    sz((size_t)UB * F + (size_t)UB * F / 32 * 8);  // fused gate/up output: x8, xd, x32 for the down GEMM
     CK(cudaMalloc(&pf, n)); uint64_t b = (uint64_t)pf;
-    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11];
+    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11]; PGLU = b + o[12];
     CK(cudaHostAlloc(&pfl, (size_t)LOGROWS * NV * 4, 0));
     auto gp = [&](const Mat& m) {
       for (int add = 0; add < 2; add++) {
@@ -281,6 +282,12 @@ struct Engine {
       }
     };
     for (auto& y : L) { gp(y.q); gp(y.k); gp(y.v); gp(y.o); gp(y.gate); gp(y.up); gp(y.down); }
+    glu = !getenv("OURS_GEMM1") && !getenv("OURS_NO_GLU") && F % 128 == 0;
+    for (auto& y : L) glu = glu && y.gate.type == GGML_Q4_K && y.up.type == GGML_Q4_K && (y.down.type == GGML_Q4_K || y.down.type == GGML_Q6_K);
+    if (glu) {
+      if (gbn == 128) reg("glu_q4k", (const void*)k_gemm_q4k<false, 128, 1, true>, 256, 2 * q4stage<128>());
+      else reg("glu_q4k", (const void*)k_gemm_q4k<false, 64, 2, true>, 256, 2 * q4stage<64>());
+    }
     gp(head);
     fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
   }
@@ -293,8 +300,10 @@ struct Engine {
   uint32_t gbn = getenv("OURS_GBN") ? atoi(getenv("OURS_GBN")) : 128;  // Q4_K GEMM tokens per block (64 or 128)
   uint32_t ksplit = getenv("OURS_KSPLIT") ? atoi(getenv("OURS_KSPLIT")) : 3;
   // split: K is cut in `split` parts (v2 kernels, add only); the parts beyond the first go to PG for the next quant_rows
-  void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo, uint32_t split = 1) {
+  // in = 0: the input is PQ8 / PD8 / PS32 (k_quant_rows); else a glu() output (x8 [UB][K], xd, x32 after it)
+  void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo, uint32_t split = 1, uint64_t in = 0) {
     PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = m.type == GGML_Q4_K && !getenv("OURS_GEMM1") ? PS32 : PS16; p.a[6] = out;
+    if (in) { p.a[3] = in; p.a[4] = in + (uint64_t)UB * m.K; p.a[5] = p.a[4] + (uint64_t)UB * m.K / 8; }
     p.u0 = m.rows; p.u1 = T; p.u2 = ldo; p.u3 = m.K;
     uint32_t bn = !getenv("OURS_GEMM1") ? gbn : GBN;
     if (split > 1 && (getenv("OURS_GEMM1") || !add || (m.type != GGML_Q4_K && m.type != GGML_Q6_K) || (uint64_t)(split - 1) * T * ldo > (uint64_t)UB * F)) split = 1;
@@ -304,6 +313,11 @@ struct Engine {
   // GPU state words (and the host mirror). One word goes through a kernel parameter: an async copy reads its pinned source
   // only when the stream reaches it, after later micro-batches have rewritten it (positions of micro-batch 3+ were wrong).
   // Longer runs (prompt tokens) are only written once per position before the prefill's final sync.
+  void glu_ffn(const Layer& y, uint32_t T) {  // PGLU = quantized silu(gate x) * (up x), x = PQ8 (ffn_norm applied)
+    PC p{}; p.a[0] = y.gate.a0; p.a[1] = y.gate.a1; p.a[2] = y.up.a0; p.a[8] = y.up.a1; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = PS32; p.a[6] = PGLU;
+    p.u0 = F; p.u1 = T; p.u2 = UB * F / 32; p.u3 = y.gate.K;
+    dispatch("glu_q4k", (T + gbn - 1) / gbn, p, F / 64);
+  }
   void set_state(uint32_t word, const uint32_t* w, uint32_t n) {
     memcpy(state + word, w, n * 4);
     if (n == 1) { PC p{}; p.u0 = word; p.u1 = w[0]; dispatch("setw", 1, p); return; }
@@ -335,8 +349,12 @@ struct Engine {
         dispatch("attn_prefill", NKV, a, (T + 16 * AWT - 1) / (16 * AWT));
       }
       quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D, ksplit);
-      quant_rows(PX, y.ffn_norm, D, T); gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F);
-      quant_rows(PG, 0, F, T, PU); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1);  // the last layer's sum has no quant_rows after it
+      quant_rows(PX, y.ffn_norm, D, T);
+      if (glu) { glu_ffn(y, T); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1, PGLU); }  // the last layer's sum has no quant_rows after it
+      else {
+        gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F);
+        quant_rows(PG, 0, F, T, PU); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1);
+      }
     }
     if (last) {
       uint32_t pl = p0 + T - 1; set_state(1, &pl, 1);  // argmax records the next token at p0 + T and advances pos
