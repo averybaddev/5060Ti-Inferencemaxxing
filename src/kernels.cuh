@@ -712,10 +712,11 @@ __global__ void __launch_bounds__(256, GMINB) k_gemm(PC pc) {
   for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) acc[i][j][k] = 0;
   const uint32_t NS = K / GKS;
   for (uint32_t st = 0; st < NS; st++) {
-    if (!GPREF || st == 0) fetch(st);
+    constexpr bool pref = GPREF || TY == GGML_Q1_0 || TY == GGML_Q2_0;  // prefetch: faster for the 1-2 bit types (measured), spills for Q3_K
+    if (!pref || st == 0) fetch(st);
     store(st);
     __syncthreads();
-    if (GPREF && st + 1 < NS) fetch(st + 1);
+    if (pref && st + 1 < NS) fetch(st + 1);
 #pragma unroll kGKK
     for (int kk = 0; kk < 4; kk++) {  // 32 positions
       uint32_t a[2][4], b[4][2];
@@ -743,6 +744,11 @@ __global__ void __launch_bounds__(256, GMINB) k_gemm(PC pc) {
             acc[mt][nt][1] += wa * db * c[1] - Wm[ra * 4 + kk] * Xs[tb * 4 + kk];
             acc[mt][nt][2] += wb * da * c[2] - Wm[rb * 4 + kk] * Xs[ta * 4 + kk];
             acc[mt][nt][3] += wb * db * c[3] - Wm[rb * 4 + kk] * Xs[tb * 4 + kk];
+          } else if constexpr (TY == GGML_Q1_0 || TY == GGML_Q2_0) {  // one weight scale per 32 (and more): one k32 mma
+            int c[4] = {0, 0, 0, 0}; mma32(c, a[mt], b[nt]);
+            const float wa = Ws[ra * 8 + 2 * kk], wb = Ws[rb * 8 + 2 * kk], da = Xd[ta * 4 + kk], db = Xd[tb * 4 + kk];
+            acc[mt][nt][0] = fmaf(__int2float_rn(c[0]), wa * da, acc[mt][nt][0]); acc[mt][nt][1] = fmaf(__int2float_rn(c[1]), wa * db, acc[mt][nt][1]);
+            acc[mt][nt][2] = fmaf(__int2float_rn(c[2]), wb * da, acc[mt][nt][2]); acc[mt][nt][3] = fmaf(__int2float_rn(c[3]), wb * db, acc[mt][nt][3]);
           } else {  // two 16-position halves with their own scale
             int c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
             uint32_t a0[2] = {a[mt][0], a[mt][1]}, a1[2] = {a[mt][2], a[mt][3]};
