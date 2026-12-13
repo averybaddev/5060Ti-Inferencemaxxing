@@ -648,21 +648,27 @@ struct Engine {
 };
 
 // Top-k / top-p / temperature sampling over a logits row (host side).
+// llama.cpp's order: top-k, then top-p and min-p on the temperature-1 distribution, then the temperature on what is left.
 struct Sampler {
-  float temp = 0, top_p = 1; uint32_t top_k = 0; std::mt19937_64 rng;
+  float temp = 0, top_p = 1, min_p = 0; uint32_t top_k = 0; std::mt19937_64 rng;
   std::vector<std::pair<double, int32_t>> cand;  // (probability, token) of the kept set, highest first
-  Sampler(float t, float p, uint32_t k, uint64_t seed) : temp(t), top_p(p), top_k(k), rng(seed) {}
+  Sampler(float t, float p, uint32_t k, uint64_t seed, float mp = 0) : temp(t), top_p(p), min_p(mp), top_k(k), rng(seed) {}
   void dist(const float* lo, uint32_t nv) {
     cand.clear(); float mx = -1e30f;
     for (uint32_t v = 0; v < nv; v++) mx = std::max(mx, lo[v]);
-    for (uint32_t v = 0; v < nv; v++) if (lo[v] > mx - 30.0f * temp) cand.push_back({(lo[v] - mx) / temp, (int32_t)v});  // the rest is < e^-30
+    const float cut = 30.0f * std::max(1.0f, temp);  // the rest is < e^-30 of the top token, before and after the temperature
+    for (uint32_t v = 0; v < nv; v++) if (lo[v] > mx - cut) cand.push_back({lo[v] - mx, (int32_t)v});
     uint32_t k = top_k ? std::min<uint32_t>(top_k, cand.size()) : cand.size();
     std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), [](auto& a, auto& b) { return a.first > b.first; }); cand.resize(k);
-    double z = 0; for (auto& c : cand) z += c.first = exp(c.first);
-    double acc = 0; size_t keep = cand.size();
-    for (size_t i = 0; i < cand.size(); i++) { acc += cand[i].first / z; if (acc >= top_p) { keep = i + 1; break; } }
-    cand.resize(keep); double z2 = 0; for (auto& c : cand) z2 += c.first;
-    for (auto& c : cand) c.first /= z2;
+    if (top_p < 1) {
+      double z = 0; for (auto& c : cand) z += exp(c.first);
+      double acc = 0; size_t keep = cand.size();
+      for (size_t i = 0; i < cand.size(); i++) { acc += exp(cand[i].first) / z; if (acc >= top_p) { keep = i + 1; break; } }
+      cand.resize(keep);
+    }
+    if (min_p > 0) { const double lm = log(min_p); size_t keep = 1; while (keep < cand.size() && cand[keep].first >= lm) keep++; cand.resize(keep); }
+    double z = 0; for (auto& c : cand) z += c.first = exp(c.first / temp);
+    for (auto& c : cand) c.first /= z;
   }
   double uni() { return std::uniform_real_distribution<double>(0, 1)(rng); }
   double prob(int32_t x) const { for (auto& c : cand) if (c.second == x) return c.first; return 0; }
@@ -912,7 +918,8 @@ int main(int argc, char** argv) {
     Generator G(e, spec, getenv("OURS_DRAFT_MODEL"));
     std::vector<int32_t> out;
     float temp = getenv("OURS_TEMP") ? atof(getenv("OURS_TEMP")) : 0;  // > 0: sampled (OURS_TOP_P, OURS_TOP_K, OURS_SEED)
-    Sampler smp(temp, getenv("OURS_TOP_P") ? atof(getenv("OURS_TOP_P")) : 1.0f, getenv("OURS_TOP_K") ? atoi(getenv("OURS_TOP_K")) : 0, getenv("OURS_SEED") ? atoll(getenv("OURS_SEED")) : 1);
+    Sampler smp(temp, getenv("OURS_TOP_P") ? atof(getenv("OURS_TOP_P")) : 1.0f, getenv("OURS_TOP_K") ? atoi(getenv("OURS_TOP_K")) : 0, getenv("OURS_SEED") ? atoll(getenv("OURS_SEED")) : 1,
+                getenv("OURS_MIN_P") ? atof(getenv("OURS_MIN_P")) : 0.0f);
     auto st = G.generate(prompt, ng, [&](int32_t t) { out.push_back(t); return !(getenv("OURS_NO_EOS") == nullptr && t == e.eos); }, temp > 0 ? &smp : nullptr);
     if (const char* of = getenv("OURS_OUT")) { FILE* f = fopen(of, "w"); for (int32_t t : out) fprintf(f, "%d\n", t); fclose(f); }
     printf("{\"n_prompt\": %zu, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",

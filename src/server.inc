@@ -5,7 +5,8 @@
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 //   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not).
-// temperature 0 (default): greedy; > 0: sampled (temperature, top_k, top_p, seed). Speculative decoding in both.
+// Sampling as llama-server: request fields temperature / top_k / top_p / min_p / seed, defaults from the command line
+// (--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05, llama-server's own); temperature 0: greedy. Speculative decoding in both.
 // One generation at a time; consecutive requests reuse the KV cache for their common prefix.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
@@ -182,10 +183,13 @@ static int thinktest() {
 
 static int serve(Engine& e, int argc, char** argv) {
   std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek"; int port = 8090; int spec = -1;
+X
   for (int i = 3; i + 1 < argc; i += 2) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
     else if (k == "--draft") draft = v; else if (k == "--alias") alias = v;
+    else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());
+    else if (k == "--top-k") d_top_k = atoi(v.c_str()); else if (k == "--min-p") d_min_p = atof(v.c_str()); else if (k == "--seed") d_seed = atoll(v.c_str());
     else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none") die("--reasoning-format: deepseek or none"); }
     else die(("unknown option " + k).c_str());
   }
@@ -252,7 +256,7 @@ static int serve(Engine& e, int argc, char** argv) {
   // GET /props (llama-server's fields that apply here): which model is loaded, context, slots, template, modalities
   const std::string model_path = argv[2];
   srv.Get("/props", [&, model_path](const httplib::Request&, httplib::Response& res) {
-    json j = {{"default_generation_settings", {{"n_ctx", e.maxctx}, {"params", {{"temperature", 0.0}, {"top_p", 1.0}, {"top_k", 0}}}}},
+    json j = {{"default_generation_settings", {{"n_ctx", e.maxctx}, {"params", {{"temperature", d_temp}, {"top_p", d_top_p}, {"top_k", d_top_k}, {"min_p", d_min_p}, {"seed", d_seed}}}}},
               {"total_slots", 1}, {"model_alias", alias}, {"model_path", model_path},
               {"modalities", {{"vision", false}, {"video", false}, {"audio", false}}},
               {"chat_template", vocab.tmpl_source()}, {"build_info", "ours (5060Ti-Inferencemaxxing)"}, {"is_sleeping", false}};
@@ -279,9 +283,14 @@ static int serve(Engine& e, int argc, char** argv) {
       json mt = body.contains("max_completion_tokens") ? body["max_completion_tokens"] : body.value("max_tokens", json());
       if (mt.is_number_integer()) { long v = mt.get<long>(); if (v < 1) return fail(400, "max_tokens must be >= 1"); maxt = std::min<long>(v, room); }
     } catch (...) { return fail(400, "bad max_tokens"); }
-    float temp = body.value("temperature", 0.0), top_p = body.value("top_p", 1.0); uint32_t top_k = body.value("top_k", 0);
-    uint64_t seed = body.value("seed", (uint64_t)std::random_device{}());
-    if (temp < 0 || temp > 5 || top_p <= 0 || top_p > 1) return fail(400, "temperature must be 0-5 and top_p in (0, 1]");
+    float temp, top_p, min_p; int top_k; long long sd;
+    try {
+      auto num = [&](const char* k, double d) { return body.contains(k) && !body[k].is_null() ? body[k].get<double>() : d; };
+      temp = num("temperature", d_temp); top_p = num("top_p", d_top_p); min_p = num("min_p", d_min_p); top_k = (int)num("top_k", d_top_k); sd = (long long)num("seed", (double)d_seed);
+    } catch (...) { return fail(400, "temperature / top_p / top_k / min_p / seed must be numbers"); }
+    if (temp < 0) temp = 0;  // llama.cpp: <= 0 is greedy
+    if (temp > 5 || top_p <= 0 || top_p > 1 || min_p < 0 || min_p >= 1) return fail(400, "temperature must be <= 5, top_p in (0, 1], min_p in [0, 1)");
+    const uint32_t top_k_u = top_k > 0 ? top_k : 0; const uint64_t seed = sd >= 0 ? (uint64_t)sd : (uint64_t)std::random_device{}();
     std::vector<std::string> stops;
     if (body.contains("stop")) {
       if (body["stop"].is_string()) stops.push_back(body["stop"]);
@@ -315,7 +324,7 @@ static int serve(Engine& e, int argc, char** argv) {
         if (ok) { std::string d = pend.substr(0, ok); pend.erase(0, ok); if (!out(d)) alive = false; }
         return finish != "stop" && alive;
       };
-      Sampler smp(temp, top_p, top_k, seed);
+      Sampler smp(temp, top_p, top_k_u, seed, min_p);
       st = G.generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr);
       if (alive) out(pend, true);  // the rest, and whatever the splitter held back
     };
