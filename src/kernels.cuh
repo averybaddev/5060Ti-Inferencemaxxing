@@ -74,15 +74,10 @@ __global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t K = pc.u0, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
-  const float* U = pc.a[6] ? ptr<float>(pc.a[6]) + (size_t)y * K : nullptr;  // a6: v = silu(x) * u (FFN product), no norm
   __shared__ float red[32];
   float v[QMAXG], ss = 0;  // one read of the input, kept in registers through the norm
 #pragma unroll
-  for (int j = 0; j < QMAXG; j++) {
-    uint32_t g = warp + QW * j; v[j] = g < K / 32 ? X[g * 32 + lane] : 0.f;
-    if (U && g < K / 32) v[j] = v[j] / (1.f + expf(-v[j])) * U[g * 32 + lane];
-    ss += v[j] * v[j];
-  }
+  for (int j = 0; j < QMAXG; j++) { uint32_t g = warp + QW * j; v[j] = g < K / 32 ? X[g * 32 + lane] : 0.f; ss += v[j] * v[j]; }
   if (G) {
     ss = warp_sum(ss); if (lane == 0) red[warp] = ss;
     __syncthreads();
