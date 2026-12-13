@@ -25,3 +25,10 @@ every path; results on all test models, not just one.
 5. (done: Qwen3.5, Q3_K / Q1_0 / Q2_0; only Qwen3-8B Q3_K decode still behind, -6%) Other formats and architectures: Q3_K, Q1_0, Q2_0, Qwen3.5 hybrid; check on every test model.
 6. (done) Server (OpenAI API) + final report (results/RESULTS.md).
 7. (done: memory OC worth ~1%, bandwidth capped at ~390 GB/s) Extra (Miles): the finished engine with the memory overclocked to the max in LACT, next to stock numbers.
+
+## Later (Miles, 2026-12-13)
+- Hybrid prompt processing: find out what llama.cpp's prefill does better (its MMQ kernels: stream-K, tile shapes,
+  int8 smem layout, q8_1 quantization; flash attention) and use its techniques (or its kernels, MIT license) for
+  prefill while keeping ours for decode. Feasible in principle: prefill is a separate path (`prefill_ub`) that only
+  has to leave the same KV cache and hidden state behind. Targets: Qwen3-4B 7365 vs 7515, Qwen3.5-0.8B 23063 vs 23837,
+  Llama-3.2-3B 9313 vs 9502, Qwen3-8B Q3_K 3489 vs 3531.
