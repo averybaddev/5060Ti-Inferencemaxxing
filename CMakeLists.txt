@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.24)
+project(rtx5060_llm CXX CUDA)
+set(CMAKE_CUDA_ARCHITECTURES 120)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 -lineinfo")
+add_executable(ours src/engine.cu)

@@ -1,0 +1,26 @@
+# Plan: a CUDA engine for the RTX 5060 Ti, forked from 6400LLMaxxing
+
+Goal: beat llama.cpp CUDA (its best settings) on the RTX 5060 Ti at equal quality, on several models, the same way the
+RX 6400 engine beat llama.cpp Vulkan. Same rules: 5 runs after a cooldown, median; logits checked against llama.cpp on
+every path; results on all test models, not just one.
+
+## What carries over from the RX 6400 engine, and what changes
+- Same: GGUF loader, lossless weight repacking into streams, model logic (qwen3, llama, mistral3, qwen35), the speculative
+  decoding policy (n-gram + draft model, adaptive, exact sampled acceptance), check / kld / bench modes, server, tools.
+- Vulkan push constants -> one `PC` struct passed by value to every kernel (same fields, so the host code ports 1:1).
+- Recorded command buffers -> CUDA graphs (stream capture); `steps(n)` = n graph launches.
+- Kernels: rewritten in CUDA for 32-wide warps; every launch uses programmatic dependent launch (PDL): a kernel issues
+  its weight loads before waiting for the previous kernel (prototype: 341-362 GB/s vs ~313 for llama.cpp's Q4_K matvec).
+- Prompt processing: tensor cores (int8 `mma.sync`) instead of dot4 GEMMs.
+
+## Steps
+0. Baseline + prototype (done): llama.cpp CUDA numbers, measured 390 GB/s read peak, Q4_K matvec with PDL.
+1. Decode, Qwen3-4B Q4_K_M (Q4_K + Q6_K, f16 KV): embed, fused norm+int8 matvec (modes: norm-in, add-out, gate/up SiLU),
+   QK-norm + RoPE + KV store, flash-decoding attention, GPU argmax, all in one graph. Gate: `check` vs llama.cpp logits;
+   then tg128 vs 122.5 tok/s.
+2. Decode tuning: launch shapes per matrix, fusion (q/k/v, small ops), int8 KV, long-context attention.
+3. Prefill: int8 tensor-core GEMM + prefill attention. Target: llama.cpp pp512 7558 (Qwen3-4B).
+4. Speculative decoding: batched verify pass, n-gram / draft drafts, sampled acceptance.
+5. Other formats and architectures: Q3_K, Q1_0, Q2_0, Qwen3.5 hybrid; check on every test model.
+6. Server (OpenAI API) + final report.
+7. Extra (Miles): the finished engine with the memory overclocked to the max in LACT, next to stock numbers.
