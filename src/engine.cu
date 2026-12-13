@@ -74,10 +74,17 @@ static int nsm = 0;
 
 // ---- Model on the GPU ----
 struct Mat { uint32_t type, rows, K; uint64_t a0, a1, a2; };
-struct Layer { Mat q, k, v, o, gate, up, down; uint64_t attn_norm, ffn_norm, q_norm, k_norm; uint32_t li = 0; };
+struct Layer {
+  Mat q, k, v, o, gate, up, down; uint64_t attn_norm, ffn_norm, q_norm, k_norm; uint32_t li = 0;  // li: index among attention / DeltaNet layers
+  bool lin = false; Mat qkv, z, beta, alpha, sout; uint64_t conv_w = 0, gp = 0;  // Qwen3.5 linear attention (Gated DeltaNet)
+};
 
 struct Engine {
   uint32_t D, F, NL, NH, NKV, HD, NV, NROT;
+  // Qwen3.5 hybrid: every interval-th layer is gated attention (head dim 256, partial RoPE, q = [q | gate] per head), the rest
+  // Gated DeltaNet with NKH key / NVH value heads of 128, conv over CD = 2 KD + VD channels; NLIN layers own a recurrent state.
+  bool hybrid = false; uint32_t NKH = 0, NVH = 0, KD = 0, VD = 0, CD = 0, NATT = 0, NLIN = 0, QF = 0;  // QF: q floats per token
+  uint8_t *ssm = nullptr, *convst = nullptr; size_t ssm_bytes = 0, conv_bytes = 0; uint64_t lqkv = 0, lconv = 0, lz = 0, lba = 0, lout = 0;
   Gguf g; uint32_t maxctx; std::string name;
   std::vector<Layer> L; Mat embd, head; uint64_t out_norm, rope_a;
   float eps = 1e-6f, rope_mscale = 1.0f; bool neox = false, qknorm = false; std::vector<float> rope_freq; int bos = -1, eos = -1;
@@ -93,6 +100,11 @@ struct Engine {
   uint8_t* hostp(uint64_t a) { return hw.data() + (a - (uint64_t)dw); }
   bool writing() const { return !hw.empty(); }
 
+  uint64_t f32n(const std::string& n, size_t len) {  // a whole f32 tensor of len values, any shape
+    const Tensor& t = g.get(n); if (t.type != GGML_F32 || (size_t)t.ne[0] * (t.ne.size() > 1 ? t.ne[1] : 1) != len) die(("bad f32 tensor " + n).c_str());
+    uint64_t a = place(len * 4); if (writing()) memcpy(hostp(a), g.ptr(t), len * 4); return a;
+  }
+  std::vector<float> fvec(const std::string& n) { const Tensor& t = g.get(n); if (t.type != GGML_F32) die(("bad f32 tensor " + n).c_str()); const float* p = (const float*)g.ptr(t); return std::vector<float>(p, p + t.ne[0]); }
   uint64_t f32(const std::string& n, uint32_t len) {
     const Tensor& t = g.get(n); if (t.type != GGML_F32 || t.ne[0] != len) die(("bad f32 tensor " + n).c_str());
     uint64_t a = place(len * 4); if (writing()) memcpy(hostp(a), g.ptr(t), len * 4); return a;
@@ -145,32 +157,50 @@ struct Engine {
     embd = mat("token_embd.weight", D, NV); out_norm = f32("output_norm.weight", D);
     head = g.has("output.weight") ? mat("output.weight", D, NV) : embd;
     rope_a = floats(rope_freq);
+    uint32_t na = 0, nl = 0, interval = hybrid ? g.getn("qwen35.full_attention_interval", 4) : 1;
     for (uint32_t l = 0; l < NL; l++) {
-      std::string b = "blk." + std::to_string(l) + "."; Layer& y = L[l]; y.li = l;
-      y.q = mat(b + "attn_q.weight", D, NH * HD); y.k = mat(b + "attn_k.weight", D, NKV * HD); y.v = mat(b + "attn_v.weight", D, NKV * HD);
-      y.o = mat(b + "attn_output.weight", NH * HD, D);
-      if (qknorm) { y.q_norm = f32(b + "attn_q_norm.weight", HD); y.k_norm = f32(b + "attn_k_norm.weight", HD); }
+      std::string b = "blk." + std::to_string(l) + "."; Layer& y = L[l];
+      y.lin = hybrid && (l + 1) % interval != 0; y.li = y.lin ? nl++ : na++;
+      if (y.lin) {
+        y.qkv = mat(b + "attn_qkv.weight", D, CD); y.z = mat(b + "attn_gate.weight", D, VD);
+        y.beta = mat(b + "ssm_beta.weight", D, NVH); y.alpha = mat(b + "ssm_alpha.weight", D, NVH); y.sout = mat(b + "ssm_out.weight", VD, D);
+        y.conv_w = f32n(b + "ssm_conv1d.weight", (size_t)4 * CD);
+        std::vector<float> gp = fvec(b + "ssm_dt.bias"), A = fvec(b + "ssm_a"), nw = fvec(b + "ssm_norm.weight");
+        if (gp.size() != NVH || A.size() != NVH || nw.size() != 128) die("bad DeltaNet parameter sizes");
+        gp.insert(gp.end(), A.begin(), A.end()); gp.insert(gp.end(), nw.begin(), nw.end()); y.gp = floats(gp);
+      } else {
+        y.q = mat(b + "attn_q.weight", D, QF); y.k = mat(b + "attn_k.weight", D, NKV * HD); y.v = mat(b + "attn_v.weight", D, NKV * HD);
+        y.o = mat(b + "attn_output.weight", NH * HD, D);
+        if (qknorm) { y.q_norm = f32(b + "attn_q_norm.weight", HD); y.k_norm = f32(b + "attn_k_norm.weight", HD); }
+      }
       y.gate = mat(b + "ffn_gate.weight", D, F); y.up = mat(b + "ffn_up.weight", D, F); y.down = mat(b + "ffn_down.weight", F, D);
-      y.attn_norm = f32(b + "attn_norm.weight", D); y.ffn_norm = f32(b + "ffn_norm.weight", D);
+      y.attn_norm = f32(b + "attn_norm.weight", D); y.ffn_norm = f32(b + (hybrid ? "post_attention_norm.weight" : "ffn_norm.weight"), D);
     }
+    NATT = na; NLIN = nl;
   }
 
   void hparams() {
     std::string arch = g.strs["general.architecture"];
-    if (arch != "qwen3" && arch != "llama" && arch != "mistral3") die(("unsupported architecture " + arch).c_str());
+    if (arch != "qwen3" && arch != "llama" && arch != "mistral3" && arch != "qwen35") die(("unsupported architecture " + arch).c_str());
+    hybrid = arch == "qwen35";
     auto key = [&](const char* k) { return arch + "." + k; };
     NL = g.getn(key("block_count")); D = g.getn(key("embedding_length")); F = g.getn(key("feed_forward_length"));
     NH = g.getn(key("attention.head_count")); NKV = g.getn(key("attention.head_count_kv"));
     HD = g.getn(key("attention.key_length"), D / NH); NV = g.get("token_embd.weight").ne[1];
     eps = g.getn(key("attention.layer_norm_rms_epsilon"));
-    if (g.getn(key("attention.value_length"), HD) != HD || HD != 128) die("head dim must be 128");
+    if (g.getn(key("attention.value_length"), HD) != HD || (HD != 128 && !(hybrid && HD == 256))) die("head dim must be 128 (256: Qwen3.5)");
     if (NH % NKV || NH / NKV > 8) die("too many query heads per KV head");
     NROT = g.getn(key("rope.dimension_count"), HD);
-    if (NROT != HD) die("partial RoPE not supported yet");
+    if (NROT != HD && !(hybrid && HD == 256 && NROT == 64)) die("partial RoPE: only Qwen3.5's 64 of 256 dims");
+    QF = NH * HD * (hybrid ? 2 : 1);
+    if (hybrid) {
+      NKH = g.getn(key("ssm.group_count")); NVH = g.getn(key("ssm.time_step_rank")); KD = 128 * NKH; VD = g.getn(key("ssm.inner_size")); CD = 2 * KD + VD;
+      if (g.getn(key("ssm.state_size")) != 128 || VD != 128 * NVH || g.getn(key("ssm.conv_kernel")) != 4 || NVH % NKH) die("unsupported DeltaNet shape");
+    }
     if (D % 256 || F % 256) die("hidden sizes must be multiples of 256");
     if (g.getn(key("attention.temperature_scale"), 0) != 0 && maxctx > g.getn(key("rope.scaling.original_context_length"), 0))
       die("attention temperature scaling would be active within the context: not supported");
-    neox = arch == "qwen3"; qknorm = g.has("blk.0.attn_q_norm.weight");
+    neox = arch == "qwen3" || hybrid; qknorm = hybrid || g.has("blk.0.attn_q_norm.weight");  // Qwen3.5: layer 0 is DeltaNet
     if (g.getn("tokenizer.ggml.add_bos_token", 0)) bos = g.getn("tokenizer.ggml.bos_token_id");
     eos = g.getn("tokenizer.ggml.eos_token_id", -1);
     // RoPE as ggml computes it, folded into one frequency per pair (see 6400LLMaxxing for the derivation)
@@ -208,12 +238,20 @@ struct Engine {
     size_t total = used; CK(cudaMalloc(&dw, total)); hw.resize(total); build();  // write into staging, then one copy
     CK(cudaMemcpy(dw, hw.data(), total, cudaMemcpyHostToDevice)); hw.clear(); hw.shrink_to_fit();
     munmap(g.map, g.size);
-    CK(cudaMalloc(&kv, (size_t)2 * NL * kvbytes()));
+    CK(cudaMalloc(&kv, (size_t)2 * NATT * kvbytes()));
+    if (hybrid) {
+      ssm_bytes = (size_t)NLIN * NVH * 128 * 128 * 4; conv_bytes = (size_t)NLIN * CD * 3 * 4;
+      CK(cudaMalloc(&ssm, ssm_bytes)); CK(cudaMalloc(&convst, conv_bytes));
+      fprintf(stderr, "hybrid: %u attention + %u DeltaNet layers, recurrent state %.1f MiB\n", NATT, NLIN, (ssm_bytes + conv_bytes) / 1048576.0);
+    }
+    const uint32_t KM = std::max({D, F, NH * HD, VD});
     size_t n = 0; std::vector<size_t> offs; auto carve = [&](size_t floats) { offs.push_back(n); n += (floats * 4 + 255) / 256 * 256; };
-    carve(D); carve(NH * HD); carve(NKV * HD); carve(NKV * HD); carve(NH * HD); carve(F); carve(VMAX * SPLITS * NH * HD); carve(VMAX * SPLITS * NH * 2); carve(NV); carve(std::max({D, F, NH * HD}) / 4); carve(std::max({D, F, NH * HD}) / 32); carve(std::max({D, F, NH * HD}) / 16);
+    carve(D); carve(QF); carve(NKV * HD); carve(NKV * HD); carve(NH * HD); carve(F); carve(VMAX * SPLITS * NH * HD); carve(VMAX * SPLITS * NH * 2); carve(NV); carve(KM / 4); carve(KM / 32); carve(KM / 16);
+    carve(CD); carve(CD); carve(VD); carve(2 * NVH); carve(VD);  // DeltaNet decode: qkv, conv out, z, beta | alpha, out
     CK(cudaMalloc(&act, n)); CK(cudaMemset(act, 0, n));
     uint64_t a = (uint64_t)act; x = a + offs[0]; q = a + offs[1]; k = a + offs[2]; v = a + offs[3]; att = a + offs[4]; ffn = a + offs[5];
     opart = a + offs[6]; mlpart = a + offs[7]; logits_a = a + offs[8]; x8 = a + offs[9]; xd = a + offs[10]; xs = a + offs[11];
+    lqkv = a + offs[12]; lconv = a + offs[13]; lz = a + offs[14]; lba = a + offs[15]; lout = a + offs[16];
     CK(cudaMalloc(&dstate, (maxctx + 8) * 4)); CK(cudaMemset(dstate, 0, (maxctx + 8) * 4)); state_a = (uint64_t)dstate;
     CK(cudaHostAlloc(&state, (maxctx + 8) * 4, cudaHostAllocMapped)); memset(state, 0, (maxctx + 8) * 4);
     uint32_t* hs; CK(cudaHostGetDevicePointer(&hs, state, 0)); hstate_a = (uint64_t)hs;
@@ -236,41 +274,57 @@ struct Engine {
       if (o && (at = std::string(o).find(k + "=")) != std::string::npos) W = atoi(o + at + k.size() + 1);
       P[k] = mv_table(m.type, mode, m.K, W); P["b" + k] = mvb_table(m.type, mode, m.K);
     };
-    for (auto& y : L) { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); use(y.gate, 2); use(y.down, 1); }
+    for (auto& y : L) {
+      if (y.lin) { use(y.qkv, 0); use(y.z, 0); use(y.beta, 0); use(y.alpha, 0); use(y.sout, 1); }
+      else { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); }
+      use(y.gate, 2); use(y.down, 1);
+    }
     use(head, 0);
     reg("embed", embd.type == GGML_Q6_K ? (const void*)k_embed<GGML_Q6_K> : embd.type == GGML_Q3_K ? (const void*)k_embed<GGML_Q3_K> : embd.type == GGML_Q1_0 ? (const void*)k_embed<GGML_Q1_0>
                  : embd.type == GGML_Q2_0 ? (const void*)k_embed<GGML_Q2_0> : (const void*)k_embed<GGML_Q4_K>, 256);
-    reg("qk_rope", kv8 ? (const void*)k_qk_rope<128, 128, 128, true> : (const void*)k_qk_rope<128, 128, 128, false>, 128);
     uint32_t G = NH / NKV, mc = std::max(maxctx / SPLITS, MINCH);
     const void* as = nullptr;
-#define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true> : (const void*)k_attn_split<GG, false>;
-    AS(1) AS(2) AS(3) AS(4) AS(8)
+    if (hybrid) {  // Qwen3.5: head dim 256, RoPE on 64 dims, q = [q | gate] per head
+      reg("qk_rope", kv8 ? (const void*)k_qk_rope<256, 64, 512, true> : (const void*)k_qk_rope<256, 64, 512, false>, 256);
+#define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true, 256, 512> : (const void*)k_attn_split<GG, false, 256, 512>;
+      AS(1) AS(2) AS(4) AS(8)
 #undef AS
+      reg("attn_merge", (const void*)k_attn_merge<256>, 256);
+      reg("gdn_conv", (const void*)k_gdn_conv, 256); reg("gdn_step", (const void*)k_gdn_step, 256);
+      reg("gdn_conv_b", (const void*)k_gdn_conv_b, 64); reg("gdn_qknorm", (const void*)k_gdn_qknorm, 128);
+      reg("gdn_step_b", (const void*)k_gdn_step_b, 128); reg("gdn_norm", (const void*)k_gdn_norm, 128);
+    } else {
+      reg("qk_rope", kv8 ? (const void*)k_qk_rope<128, 128, 128, true> : (const void*)k_qk_rope<128, 128, 128, false>, 128);
+#define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true> : (const void*)k_attn_split<GG, false>;
+      AS(1) AS(2) AS(3) AS(4) AS(8)
+#undef AS
+      reg("attn_merge", (const void*)k_attn_merge<128>, 128);
+    }
     if (!as) die("query heads per KV head must be 1, 2, 3, 4 or 8");
     reg("attn_split", as, 256, (size_t)G * mc * 4); attn_mc = mc;
-    reg("attn_merge", (const void*)k_attn_merge<128>, 128);
     const void* ap = nullptr;
 #define AP(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true> : (const void*)k_attn_prefill<GG, false>;
-    AP(1) AP(2) AP(3) AP(4) AP(8)
+    if (!hybrid) { AP(1) AP(2) AP(3) AP(4) AP(8) }
 #undef AP
-    reg("attn_prefill", ap, 32 * G * AWT, attn_smem());
+    if (!hybrid) reg("attn_prefill", ap, 32 * G * AWT, attn_smem());  // head dim 128 only: Qwen3.5 prefills with decode attention
     reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 32 * QW); reg("quant_rows", (const void*)k_quant_rows, 256);
   }
   uint32_t attn_mc = 0;
 
   // ---- Prefill: the prompt in micro-batches of up to UB tokens, tensor-core GEMMs ----
   static constexpr uint32_t UB = 512, VMAX = 64, LOGROWS = 64;  // VMAX: attention rows per launch (partials buffer)
-  uint8_t* pf = nullptr; uint64_t PGLU = 0; bool glu = false; uint64_t PX, PQ8, PD8, PS16, PS32, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
+  uint8_t* pf = nullptr; uint64_t PGLU = 0, PB = 0; bool glu = false; uint64_t PX, PQ8, PD8, PS16, PS32, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
   static constexpr size_t GSMEM = (size_t)(GBM + GBN) * GRS + (GBM * 8 + GBN * 8) * 4;
   void pf_init() {
     if (pf) return;
-    uint32_t Kmax = std::max({D, F, NH * HD});
+    uint32_t Kmax = std::max({D, F, NH * HD, VD}), FC = std::max(F, CD);  // hybrid: PG / PU also hold DeltaNet qkv / conv out
     size_t n = 0; std::vector<size_t> o; auto sz = [&](size_t b) { o.push_back(n); n += (b + 255) / 256 * 256; };
-    sz((size_t)UB * D * 4); sz((size_t)UB * Kmax); sz((size_t)UB * Kmax / 32 * 4); sz((size_t)UB * Kmax / 16 * 4); sz((size_t)UB * NH * HD * 4);
-    sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NH * HD * 4); sz((size_t)UB * F * 4); sz((size_t)UB * F * 4); sz((size_t)LOGROWS * NV * 4); sz((size_t)UB * Kmax / 32 * 4);
+    sz((size_t)UB * D * 4); sz((size_t)UB * Kmax); sz((size_t)UB * Kmax / 32 * 4); sz((size_t)UB * Kmax / 16 * 4); sz((size_t)UB * std::max(QF, VD) * 4);
+    sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * std::max(NH * HD, VD) * 4); sz((size_t)UB * FC * 4); sz((size_t)UB * FC * 4); sz((size_t)LOGROWS * NV * 4); sz((size_t)UB * Kmax / 32 * 4);
     sz((size_t)UB * F + (size_t)UB * F / 32 * 8);  // fused gate/up output: x8, xd, x32 for the down GEMM
+    sz((size_t)UB * 2 * NVH * 4);  // DeltaNet beta | alpha
     CK(cudaMalloc(&pf, n)); uint64_t b = (uint64_t)pf;
-    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11]; PGLU = b + o[12];
+    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11]; PGLU = b + o[12]; PB = b + o[13];
     CK(cudaHostAlloc(&pfl, (size_t)LOGROWS * NV * 4, 0));
     auto gp = [&](const Mat& m) {
       for (int add = 0; add < 2; add++) {
@@ -295,7 +349,10 @@ struct Engine {
         reg(k, f, 256, GSMEM);
       }
     };
-    for (auto& y : L) { gp(y.q); gp(y.k); gp(y.v); gp(y.o); gp(y.gate); gp(y.up); gp(y.down); }
+    for (auto& y : L) {
+      if (y.lin) { gp(y.qkv); gp(y.z); gp(y.beta); gp(y.alpha); gp(y.sout); } else { gp(y.q); gp(y.k); gp(y.v); gp(y.o); }
+      gp(y.gate); gp(y.up); gp(y.down);
+    }
     glu = !getenv("OURS_GEMM1") && !getenv("OURS_NO_GLU") && F % 128 == 0;
     for (auto& y : L) glu = glu && y.gate.type == GGML_Q4_K && y.up.type == GGML_Q4_K && (y.down.type == GGML_Q4_K || y.down.type == GGML_Q6_K);
     if (glu) {
@@ -350,7 +407,7 @@ struct Engine {
     if (!vout) { CK(cudaHostAlloc(&vout, VT * 4, cudaHostAllocMapped)); uint32_t* d; CK(cudaHostGetDevicePointer(&d, vout, 0)); vout_a = (uint64_t)d; }
     // up to vmv tokens: batched matvecs (each extra token costs ~1.3 ms on Qwen3-4B), more: the tensor-core prefill path (~12.5 ms)
     static const uint32_t vmv = getenv("OURS_VMV") ? atoi(getenv("OURS_VMV")) : 4;
-    if (T > vmv) { prefill_ub(toks, T, pos, false); quant_rows(PX, out_norm, D, T); gemm(head, false, T, PLOG, NV); }
+    if (T > vmv || hybrid) { prefill_ub(toks, T, pos, false, hybrid); quant_rows(PX, out_norm, D, T); gemm(head, false, T, PLOG, NV); }
     else {
       set_state(1, &pos, 1); set_state(2 + pos, (const uint32_t*)toks, T);
       PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; e.u2 = D; dispatch("embed", T, e);
@@ -400,30 +457,64 @@ struct Engine {
   }
   // Tokens at positions p0..p0+T-1 (T <= UB). last: then the LM head + argmax on the last row, so decode steps() continue
   // from position p0 + T exactly as after feed().
-  void prefill_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
+  // DeltaNet conv + recurrence for T tokens: conv input sq [T][CD], beta at sba [ab][NVH] then alpha, z [T][VD], out [T][VD].
+  // cv: conv output scratch [T][CD]
+  void lin_core(const Layer& y, uint32_t T, uint64_t sq, uint64_t sba, uint32_t ab, uint64_t z, uint64_t out, bool keep, uint64_t cv) {
+    PC c{}; c.a[0] = sq; c.a[1] = y.conv_w; c.a[2] = (uint64_t)convst + (uint64_t)y.li * CD * 3 * 4; c.a[3] = cv; c.u0 = CD; c.u1 = T; c.u2 = keep;
+    PC st{}; st.a[0] = cv; st.a[1] = sba; st.a[2] = y.gp; st.a[3] = z; st.a[4] = (uint64_t)ssm + (uint64_t)y.li * NVH * 128 * 128 * 4; st.a[5] = out;
+    st.u0 = T; st.u1 = NKH; st.u2 = ab * NVH; st.u3 = keep; st.f0 = eps;
+    if (T == 1) { dispatch("gdn_conv", (CD + 255) / 256, c); dispatch("gdn_step", NVH, st); return; }  // decode
+    dispatch("gdn_conv_b", (CD + 63) / 64, c);
+    PC qn{}; qn.a[0] = cv; qn.u0 = CD; qn.f0 = eps; dispatch("gdn_qknorm", 2 * NKH, qn, T);
+    dispatch("gdn_step_b", NVH * GDN_BPH, st); dispatch("gdn_norm", NVH, st, T);
+  }
+  uint8_t* vsave = nullptr;  // Qwen3.5 verify: per DeltaNet layer [VT][CD] conv input, then beta [VT][NVH], alpha [VT][NVH]
+  uint64_t vslot(const Layer& y) {
+    if (!vsave) CK(cudaMalloc(&vsave, (size_t)NLIN * VT * (CD + 2 * NVH) * 4));
+    return (uint64_t)vsave + (uint64_t)y.li * VT * (CD + 2 * NVH) * 4;
+  }
+  // Qwen3.5 after a verify pass: replay the first n rows (the accepted tokens) of every DeltaNet layer into its state, from
+  // the inputs the pass kept. Other models: nothing to do (rejected KV rows are simply overwritten later).
+  void commit(uint32_t n) {
+    if (!hybrid || !n) return;
+    for (const Layer& y : L) if (y.lin) { const uint64_t sq = vslot(y); lin_core(y, n, sq, sq + (uint64_t)VT * CD * 4, VT, PQ, PATT, false, PU); }
+    CK(cudaStreamSynchronize(stream));
+  }
+  // vpass (Qwen3.5 verify pass): DeltaNet states are read, not written; each layer's conv input and beta / alpha go to vsave
+  // for commit(). A new sequence (p0 = 0) starts from zero states.
+  void prefill_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last, bool vpass = false) {
+    if (hybrid && p0 == 0 && !vpass) { CK(cudaMemsetAsync(ssm, 0, ssm_bytes, stream)); CK(cudaMemsetAsync(convst, 0, conv_bytes, stream)); }
     set_state(1, &p0, 1); set_state(2 + p0, (const uint32_t*)toks, T);
     PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; e.u2 = D; dispatch("embed", T, e);
     const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
       quant_rows(PX, y.attn_norm, D, T);
-      gemm(y.q, false, T, PQ, NH * HD); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD);
+      if (y.lin) {  // DeltaNet over the micro-batch: projections, conv, the recurrence token by token in one launch per layer
+        const uint64_t sq = vpass ? vslot(y) : PG, sba = vpass ? sq + (uint64_t)VT * CD * 4 : PB, ab = vpass ? VT : UB;
+        gemm(y.qkv, false, T, sq, CD); gemm(y.z, false, T, PQ, VD); gemm(y.beta, false, T, sba, NVH); gemm(y.alpha, false, T, sba + (uint64_t)ab * NVH * 4, NVH);
+        lin_core(y, T, sq, sba, ab, PQ, PATT, vpass, PU);
+        quant_rows(PATT, 0, VD, T); gemm(y.sout, true, T, PX, D, ksplit);
+      } else {
+      gemm(y.q, false, T, PQ, QF); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD);
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T);
-      if (getenv("OURS_PF_DECATT")) {  // old path (debugging): decode attention over VMAX-row chunks
+      if (hybrid || getenv("OURS_PF_DECATT")) {  // decode attention over VMAX-row chunks (Qwen3.5: head dim 256; else debugging)
         for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
           uint32_t rows = std::min(VMAX, T - c0);
-          PC a{}; a.a[0] = PQ + (uint64_t)c0 * NH * HD * 4; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart;
+          PC a{}; a.a[0] = PQ + (uint64_t)c0 * QF * 4; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart;
           a.a[5] = PATT + (uint64_t)c0 * NH * HD * 4; a.a[8] = c0; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc;
           dispatch("attn_split", NKV * SPLITS, a, rows);
-          a.a[0] = a.a[1] = a.a[2] = 0; dispatch("attn_merge", NH, a, rows);  // a0 = 0: no int8 copy (quant_rows below)
+          a.a[0] = a.a[1] = a.a[2] = 0; a.a[6] = hybrid ? PQ + (uint64_t)c0 * QF * 4 : 0;  // gated: the q buffer
+          dispatch("attn_merge", NH, a, rows);  // a0 = 0: no int8 copy (quant_rows below)
         }
       } else {
         PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = T;
         dispatch("attn_prefill", NKV, a, (T + 16 * AWT - 1) / (16 * AWT));
       }
       quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D, ksplit);
+      }
       quant_rows(PX, y.ffn_norm, D, T);
       if (glu) { glu_ffn(y, T); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1, PGLU); }  // the last layer's sum has no quant_rows after it
       else {
@@ -460,7 +551,8 @@ struct Engine {
     cudaLaunchAttribute at[1]; at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[0].val.programmaticStreamSerializationAllowed = pdl;
     cfg.attrs = at; cfg.numAttrs = 1;
     void* args[] = {&pc};
-    CK(cudaLaunchKernelExC(&cfg, k.f, args));
+    if (cudaError_t err = cudaLaunchKernelExC(&cfg, k.f, args); err != cudaSuccess)
+      die((n + " (" + std::to_string(groups) + " x " + std::to_string(gy) + " x " + std::to_string(gz) + ", smem " + std::to_string(k.smem) + "): " + cudaGetErrorString(err)).c_str());
     if (trace) { fprintf(stderr, "%s (%u x %u) ...", n.c_str(), groups, gy); CK(cudaStreamSynchronize(stream)); fprintf(stderr, " ok\n"); }
   }
   void quant(uint64_t in, uint64_t normw, uint32_t K, uint32_t rows = 1) {  // -> x8 / xd / xs (normw = 0: no norm)
@@ -495,13 +587,21 @@ struct Engine {
     const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
+      if (y.lin) {
+        quant(x, y.attn_norm, D); mv(y.qkv, 0, lqkv); mv(y.z, 0, lz); mv(y.beta, 0, lba); mv(y.alpha, 0, lba + NVH * 4);
+        lin_core(y, 1, lqkv, lba, 1, lz, lout, false, lconv);
+        quant(lout, 0, VD); mv(y.sout, 1, x);
+        quant(x, y.ffn_norm, D); mv(y.gate, 2, ffn, &y.up);
+        quant(ffn, 0, F); mv(y.down, 1, x);
+        continue;
+      }
       quant(x, y.attn_norm, D); mv(y.q, 0, q); mv(y.k, 0, k); mv(y.v, 0, v);
       PC r{}; r.a[0] = q; r.a[1] = k; r.a[2] = v; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r);
       PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc;
       dispatch("attn_split", NKV * SPLITS, a);
-      PC mg = a; mg.a[0] = x8; mg.a[1] = xd; mg.a[2] = xs; dispatch("attn_merge", NH, mg);
+      PC mg = a; mg.a[0] = x8; mg.a[1] = xd; mg.a[2] = xs; mg.a[6] = hybrid ? q : 0; dispatch("attn_merge", NH, mg);
       mv(y.o, 1, x);  // input quantized by attn_merge
       quant(x, y.ffn_norm, D); mv(y.gate, 2, ffn, &y.up);
       quant(ffn, 0, F); mv(y.down, 1, x);
@@ -515,6 +615,7 @@ struct Engine {
     CK(cudaStreamSynchronize(stream));
   }
   void feed(uint32_t token, uint32_t pos) {  // sets token and position on the GPU, then one decode step
+    if (hybrid && pos == 0) { CK(cudaMemsetAsync(ssm, 0, ssm_bytes, stream)); CK(cudaMemsetAsync(convst, 0, conv_bytes, stream)); }  // a new sequence
     state[0] = token; state[1] = pos; state[2 + pos] = token;
     CK(cudaMemcpyAsync(dstate, state, 8, cudaMemcpyHostToDevice, stream));
     CK(cudaMemcpyAsync(dstate + 2 + pos, state + 2 + pos, 4, cudaMemcpyHostToDevice, stream));
@@ -566,6 +667,7 @@ struct Generator {
     if (spec >= 2) {
       if (!draft_model) die("spec 2/3 need a draft model (OURS_DRAFT_MODEL)");
       dm = new Engine; dm->load(draft_model, e.maxctx); dm->pipelines(); dm->record();
+      if (dm->hybrid) die("a Qwen3.5 draft model is not supported (its recurrent state cannot roll back)");
       if (dm->NV != e.NV) fprintf(stderr, "note: draft vocab %u, target %u\n", dm->NV, e.NV);
     }
   }
@@ -623,7 +725,10 @@ struct Generator {
     Stats st; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VT > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
+    if (e.hybrid && c < kvn) c = 0;  // the recurrent state only exists for the whole history: reuse only if all of it matches
     st.cached = c; h.assign(prompt.begin(), prompt.end());
+    // Qwen3.5: calibration's decode step writes the recurrent state, so it runs first, at position 0 (the prefill then starts over)
+    if (spec && !cost[1] && e.hybrid) { calibrate(prompt[0], 0); c = 0; st.cached = 0; }
     double tp = now(); e.prefill(h.data() + c, np - c, c);
     if (dm) { dpos = std::min(dpos, c); if (!lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; } }
     st.prefill_s = now() - tp;
@@ -664,8 +769,10 @@ struct Generator {
       uint32_t base = pos;
       for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
       bool stop = !go || st.made >= n;
+      const uint32_t keep = stop ? std::min<uint32_t>(kvn + 1, base + a + 1) : base + a + 1;  // KV holds the accepted drafts too
+      e.commit(keep - base);  // Qwen3.5: the recurrent state takes exactly the kept tokens
       ema(cost[in.size()], now() - ts, 0.2);
-      if (stop) { kvn = std::min<uint32_t>(kvn + 1, base + a + 1); break; }
+      if (stop) { kvn = keep; break; }
       pos += a + 1; tok = next;
       if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
     }
@@ -731,7 +838,7 @@ int main(int argc, char** argv) {
       if (i < lb) { skipped++; continue; }
       if (i < npf) { int rr = i - lb; if (rr % Engine::LOGROWS == 0) slice = e.pf_logits(rr, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(rr % Engine::LOGROWS) * e.NV; }
       else if (vt) {  // OURS_VERIFY=vt: the rest through verify passes of vt tokens (each row's logits and GPU argmax)
-        if ((i - npf) % vt == 0) { int T = std::min(vt, n - i); vo = e.verify(&toks[i], T, i); vslice = e.verify_logits(T); v0 = i; }
+        if ((i - npf) % vt == 0) { int T = std::min(vt, n - i); vo = e.verify(&toks[i], T, i); vslice = e.verify_logits(T); e.commit(T); v0 = i; }
         o = vslice + (size_t)(i - v0) * e.NV;
       }
       else { e.feed(toks[i], i); o = e.logits_h; }

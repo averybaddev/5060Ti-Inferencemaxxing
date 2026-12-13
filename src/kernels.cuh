@@ -467,37 +467,39 @@ __global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
 // position state[1] + a8 + t (a8: first row of this chunk of a prefill).
 constexpr uint32_t SPLITS = 16, MINCH = 96;
 // 8 dims (lane's slice i of a 128-dim row) as floats; KV8: int8 values, scale returned separately (applied per 8-dim piece)
-template <bool KV8>
+template <bool KV8, int HD = 128>
 __device__ __forceinline__ void kv8dims(uint64_t base, uint32_t ctx, uint32_t nkvh, size_t row, uint32_t i, float* f, float& sc) {
   if (!KV8) {
-    uint4 k = ptr<const uint4>(base)[row * 16 + i]; const __half2* kh = (const __half2*)&k;
+    uint4 k = ptr<const uint4>(base)[row * (HD / 8) + i]; const __half2* kh = (const __half2*)&k;
 #pragma unroll
     for (int e = 0; e < 4; e++) { float2 t = __half22float2(kh[e]); f[2 * e] = t.x; f[2 * e + 1] = t.y; }
     sc = 1.f; return;
   }
-  uint2 k = ptr<const uint2>(base)[row * 16 + i];
+  uint2 k = ptr<const uint2>(base)[row * (HD / 8) + i];
 #pragma unroll
   for (int e = 0; e < 4; e++) { f[e] = (float)(int8_t)(k.x >> (8 * e)); f[4 + e] = (float)(int8_t)(k.y >> (8 * e)); }
-  sc = __half2float(ptr<const __half>(base + (uint64_t)nkvh * ctx * 128)[row * 4 + i / 4]);
+  sc = __half2float(ptr<const __half>(base + (uint64_t)nkvh * ctx * HD)[row * (HD / 32) + i / 4]);
 }
 
-template <int G, bool KV8>
+// HD 256 (Qwen3.5): 32 lanes per position; QS = q floats per head (2 HD: gated attention, [q | gate] per head)
+template <int G, bool KV8, int HD = 128, int QS = HD>
 __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   pdl_trigger(); pdl_wait();
+  constexpr int LP = HD / 8, PP = 256 / LP;  // lanes per position (8 dims each), positions in flight
   extern __shared__ float sc[];  // [G][u3]
-  __shared__ float4 qv[G][32];
+  __shared__ float4 qv[G][HD / 4];
   const uint32_t NH = pc.u1, NKV = pc.u2, ctx = pc.u0, MC = pc.u3, tid = threadIdx.x;
   const uint32_t kvh = blockIdx.x % NKV, split = blockIdx.x / NKV, t = blockIdx.y;
   const uint32_t n = ptr<uint32_t>(pc.a[7])[1] + (uint32_t)pc.a[8] + t + 1, chunk = max((n + SPLITS - 1) / SPLITS, MINCH), p0 = split * chunk, p1 = min(n, p0 + chunk);
   float* O = ptr<float>(pc.a[3]); float* ML = ptr<float>(pc.a[4]);
   const uint32_t hbase = (t * SPLITS + split) * NH + kvh * G;
   if (p0 >= p1) { if (tid < G) { ML[(hbase + tid) * 2] = -1e30f; ML[(hbase + tid) * 2 + 1] = 0; } return; }
-  for (uint32_t i = tid; i < G * 32; i += 256) qv[i / 32][i % 32] = ptr<const float4>(pc.a[0])[((size_t)t * NH + kvh * G + i / 32) * 32 + i % 32];
+  for (uint32_t i = tid; i < G * HD / 4; i += 256) qv[i / (HD / 4)][i % (HD / 4)] = ptr<const float4>(pc.a[0])[((size_t)t * NH + kvh * G + i / (HD / 4)) * (QS / 4) + i % (HD / 4)];
   __syncthreads();
-  const uint32_t g = tid / 16, l = tid % 16;
-  for (uint32_t pb = p0; pb < p1; pb += 16) {  // 16 lanes per position, 8 dims each; whole warps iterate (shuffles below)
+  const uint32_t g = tid / LP, l = tid % LP;
+  for (uint32_t pb = p0; pb < p1; pb += PP) {  // LP lanes per position, 8 dims each; whole warps iterate (shuffles below)
     const uint32_t p = pb + g; const bool ok = p < p1;
-    float kf[8], ks = 0; if (ok) kv8dims<KV8>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + p, l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
+    float kf[8], ks = 0; if (ok) kv8dims<KV8, HD>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + p, l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
     float s[G];
 #pragma unroll
     for (int hh = 0; hh < G; hh++) {
@@ -506,8 +508,8 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
     }
 #pragma unroll
     for (int hh = 0; hh < G; hh++) {
-      float v = s[hh]; for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-      if (l == 0 && ok) sc[hh * MC + p - p0] = v * 0.08838834764831845f;
+      float v = s[hh]; for (int o = LP / 2; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+      if (l == 0 && ok) sc[hh * MC + p - p0] = v * rsqrtf((float)HD);
     }
   }
   __syncthreads();
@@ -520,20 +522,20 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
     if (lane == 0) { ML[(hbase + w) * 2] = m; ML[(hbase + w) * 2 + 1] = sum; }
   }
   __syncthreads();
-  const uint32_t c = tid / 16, r = tid % 16;  // dims 8c..8c+7 of rows p0 + r, p0 + r + 16, ...
+  const uint32_t c = tid / PP, r = tid % PP;  // dims 8c..8c+7 of rows p0 + r, p0 + r + PP, ...
   float o[G][8];
 #pragma unroll
   for (int hh = 0; hh < G; hh++) for (int e = 0; e < 8; e++) o[hh][e] = 0;
-  for (uint32_t p = p0 + r; p < p1; p += 16) {
-    float vf[8], vs; kv8dims<KV8>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + p, c, vf, vs);
+  for (uint32_t p = p0 + r; p < p1; p += PP) {
+    float vf[8], vs; kv8dims<KV8, HD>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + p, c, vf, vs);
 #pragma unroll
     for (int hh = 0; hh < G; hh++) { float wgt = sc[hh * MC + p - p0] * vs; for (int e = 0; e < 8; e++) o[hh][e] += wgt * vf[e]; }
   }
 #pragma unroll
   for (int hh = 0; hh < G; hh++) {
-    for (int e = 0; e < 8; e++) for (int of = 8; of; of >>= 1) o[hh][e] += __shfl_xor_sync(~0u, o[hh][e], of);
+    for (int e = 0; e < 8; e++) for (int of = PP / 2; of; of >>= 1) o[hh][e] += __shfl_xor_sync(~0u, o[hh][e], of);
     if (r == 0) {
-      float4* dst = ptr<float4>(pc.a[3]) + (size_t)(hbase + hh) * 32 + 2 * c;
+      float4* dst = ptr<float4>(pc.a[3]) + (size_t)(hbase + hh) * (HD / 4) + 2 * c;
       dst[0] = make_float4(o[hh][0], o[hh][1], o[hh][2], o[hh][3]); dst[1] = make_float4(o[hh][4], o[hh][5], o[hh][6], o[hh][7]);
     }
   }
@@ -551,9 +553,187 @@ __global__ void __launch_bounds__(HD) k_attn_merge(PC pc) {
     float m = ML[((t * SPLITS + s) * NH + h) * 2]; if (m <= -1e29f) continue;
     float wgt = expf(m - gm); num += wgt * O[((size_t)(t * SPLITS + s) * NH + h) * HD + d]; den += wgt * ML[((t * SPLITS + s) * NH + h) * 2 + 1];
   }
-  const float y = num / den; const size_t i = ((size_t)t * NH + h) * HD + d;
+  float y = num / den; const size_t i = ((size_t)t * NH + h) * HD + d;
+  if (pc.a[6]) y /= 1.f + expf(-ptr<const float>(pc.a[6])[((size_t)t * NH + h) * 2 * HD + HD + d]);  // gated (Qwen3.5): q buffer [q | gate]
   ptr<float>(pc.a[5])[i] = y;
   if (pc.a[0]) quant32(y, d & 31, ptr<int8_t>(pc.a[0]), ptr<float>(pc.a[1]), ptr<float>(pc.a[2]), i);  // o-proj input, no k_quant
+}
+
+// ---- Gated DeltaNet (Qwen3.5 linear attention) ----
+// Step 1: causal depthwise conv (4 taps) + SiLU per channel over T tokens. a0 in [T][C], a1 taps [C][4] (tap 0 = oldest),
+// a2 state [C][3] (last 3 inputs, oldest first), a3 out [T][C]; u0 C, u1 T, u2 = 1: leave the state (verify pass).
+static __global__ void __launch_bounds__(256) k_gdn_conv(PC pc) {
+  pdl_trigger(); pdl_wait();
+  const uint32_t c = blockIdx.x * 256 + threadIdx.x, C = pc.u0; if (c >= C) return;
+  const float* X = ptr<const float>(pc.a[0]); const float4 w = ptr<const float4>(pc.a[1])[c]; float* S = ptr<float>(pc.a[2]); float* O = ptr<float>(pc.a[3]);
+  float s0 = S[c * 3], s1 = S[c * 3 + 1], s2 = S[c * 3 + 2];
+  for (uint32_t t = 0; t < pc.u1; t++) {
+    const float x = X[(size_t)t * C + c], y = w.x * s0 + w.y * s1 + w.z * s2 + w.w * x;
+    O[(size_t)t * C + c] = y / (1.f + expf(-y)); s0 = s1; s1 = s2; s2 = x;
+  }
+  if (!pc.u2) { S[c * 3] = s0; S[c * 3 + 1] = s1; S[c * 3 + 2] = s2; }
+}
+// Step 2: the delta rule per value head (block h, 256 threads) over T tokens, then the gated RMS norm. Head size 128.
+// State S[i][j] (key dim i, value dim j) f32 at a4 + ((h * 128 + i) * 128 + j) * 4; thread (j, half) keeps rows
+// 64 half .. +63 of column j in registers. Per token: q, k L2-normalized; S *= exp(g); delta = (v - S^T k) beta;
+// S += k delta^T; o = S^T q / sqrt(128); out = rmsnorm(o) w silu(z), g = softplus(alpha + dt_bias) A, beta = sigmoid(b).
+// a0 conv out [T][C] (q of key head kh at kh*128, k at 128 NKH + kh*128, v at 256 NKH + h*128), a1 beta_raw [T][NVH]
+// (alpha_raw at a1 + u2 floats), a2 [dt_bias NVH | A NVH | norm w 128], a3 z [T][128 NVH], a4 state, a5 out [T][128 NVH].
+// u0 T, u1 NKH, u3 = 1: leave the state (verify pass), f0 eps. Value head h reads key head h % NKH (as ggml does).
+static __global__ void __launch_bounds__(256) k_gdn_step(PC pc) {
+  pdl_trigger(); pdl_wait();
+  __shared__ float qs[128], ks[128], red[8], part[2][128];
+  const uint32_t NVH = gridDim.x, NKH = pc.u1, KD = 128 * NKH, VD = 128 * NVH, C = 2 * KD + VD;
+  const uint32_t h = blockIdx.x, tid = threadIdx.x, j = tid & 127, hf = tid >> 7, kh = h % NKH, w = tid >> 5, lane = tid & 31;
+  const float* X = ptr<const float>(pc.a[0]); const float* BA = ptr<const float>(pc.a[1]); const float* P = ptr<const float>(pc.a[2]);
+  const float* Z = ptr<const float>(pc.a[3]); float* St = ptr<float>(pc.a[4]); float* O = ptr<float>(pc.a[5]);
+  float s[64];
+  const size_t sb = ((size_t)h * 128 + hf * 64) * 128 + j;
+#pragma unroll
+  for (int m = 0; m < 64; m++) s[m] = St[sb + m * 128];
+  const float dt = P[h], A = P[NVH + h], nw = P[2 * NVH + j];
+  for (uint32_t t = 0; t < pc.u0; t++) {
+    float xv = X[(size_t)t * C + hf * KD + kh * 128 + j];  // half 0: q, half 1: k
+    float ss = warp_sum(xv * xv); if (lane == 0) red[w] = ss;
+    __syncthreads();
+    xv *= rsqrtf(red[4 * hf] + red[4 * hf + 1] + red[4 * hf + 2] + red[4 * hf + 3] + pc.f0);
+    if (hf == 0) qs[j] = xv; else ks[j] = xv;
+    const float a = BA[pc.u2 + t * NVH + h] + dt;
+    const float decay = expf((a > 20.f ? a : log1pf(expf(a))) * A), beta = 1.f / (1.f + expf(-BA[t * NVH + h]));
+    __syncthreads();
+    float acc = 0;
+#pragma unroll
+    for (int m = 0; m < 64; m++) { s[m] *= decay; acc += s[m] * ks[hf * 64 + m]; }
+    part[hf][j] = acc;
+    __syncthreads();
+    const float delta = (X[(size_t)t * C + 2 * KD + h * 128 + j] - (part[0][j] + part[1][j])) * beta;
+    float acc2 = 0;
+#pragma unroll
+    for (int m = 0; m < 64; m++) { s[m] += ks[hf * 64 + m] * delta; acc2 += s[m] * qs[hf * 64 + m]; }
+    __syncthreads();
+    part[hf][j] = acc2;
+    __syncthreads();
+    const float o = (part[0][j] + part[1][j]) * 0.08838834764831845f;
+    const float s2 = warp_sum(o * o); if (lane == 0 && hf == 0) red[w] = s2;  // warps 0..3 hold the 128 values
+    __syncthreads();
+    if (hf == 0) {
+      const float z = Z[(size_t)t * VD + h * 128 + j];
+      O[(size_t)t * VD + h * 128 + j] = o * rsqrtf((red[0] + red[1] + red[2] + red[3]) / 128.f + pc.f0) * nw * z / (1.f + expf(-z));
+    }
+    __syncthreads();
+  }
+  if (!pc.u3)
+#pragma unroll
+    for (int m = 0; m < 64; m++) St[sb + m * 128] = s[m];
+}
+
+// ---- Gated DeltaNet, batched form (T > 1): conv (more blocks, unrolled loads), then q / k L2 norm in place, then the
+// recurrence with each value column j on 16 lanes (8 state rows each: columns are independent once q and k are normalized,
+// so no block barriers), then the gated RMS norm. Same math as k_gdn_conv + k_gdn_step.
+static __global__ void __launch_bounds__(64) k_gdn_conv_b(PC pc) {  // same contract as k_gdn_conv
+  pdl_trigger(); pdl_wait();
+  const uint32_t c = blockIdx.x * 64 + threadIdx.x, C = pc.u0, T = pc.u1; if (c >= C) return;
+  const float* X = ptr<const float>(pc.a[0]); const float4 w = ptr<const float4>(pc.a[1])[c]; float* S = ptr<float>(pc.a[2]); float* O = ptr<float>(pc.a[3]);
+  float s0 = S[c * 3], s1 = S[c * 3 + 1], s2 = S[c * 3 + 2];
+  for (uint32_t t0 = 0; t0 < T; t0 += 8) {
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) x[i] = t0 + i < T ? X[(size_t)(t0 + i) * C + c] : 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      if (t0 + i >= T) break;
+      const float y = w.x * s0 + w.y * s1 + w.z * s2 + w.w * x[i];
+      O[(size_t)(t0 + i) * C + c] = y / (1.f + expf(-y)); s0 = s1; s1 = s2; s2 = x[i];
+    }
+  }
+  if (!pc.u2) { S[c * 3] = s0; S[c * 3 + 1] = s1; S[c * 3 + 2] = s2; }
+}
+// q and k vectors (2 NKH per token, 128 floats) of the conv output a0 [T][C] scaled by rsqrt(sum x^2 + eps). Grid (2 NKH, T).
+static __global__ void __launch_bounds__(128) k_gdn_qknorm(PC pc) {
+  pdl_trigger(); pdl_wait();
+  __shared__ float red[4];
+  float* X = ptr<float>(pc.a[0]) + (size_t)blockIdx.y * pc.u0 + blockIdx.x * 128 + threadIdx.x;
+  const float x = *X, ss = warp_sum(x * x); if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+  __syncthreads();
+  *X = x * rsqrtf(red[0] + red[1] + red[2] + red[3] + pc.f0);
+}
+// Recurrence: lane = R rows (slice sl) x NCL value columns of head h; 128 / R lanes per column group (shuffle-reduced),
+// 4 warps per block, 128 / CPB blocks per head. a0 conv out with normalized q / k, a1 beta / alpha (alpha at + u2 floats),
+// a2 params, a4 state, a5 raw o [T][VD]; u0 T, u1 NKH, u3 = 1: keep the state. Inputs of TC tokens are staged in shared
+// memory per chunk; S' = decay S + k delta with delta = (v - decay S^T k) beta, and o = decay S^T q + delta (k.q), so
+// both dot products reduce together.
+constexpr int GDN_R = 8, GDN_NCL = 4, GDN_LPC = 128 / GDN_R, GDN_CPB = 4 * (32 / GDN_LPC) * GDN_NCL, GDN_BPH = 128 / GDN_CPB;
+static __global__ void __launch_bounds__(128) k_gdn_step_b(PC pc) {
+  pdl_trigger(); pdl_wait();
+  constexpr int R = GDN_R, NCL = GDN_NCL, LPC = GDN_LPC, GPW = 32 / LPC, CPB = GDN_CPB, BPH = GDN_BPH;
+  constexpr int TC = 16;  // tokens per chunk: the block stages their inputs in shared memory with one burst of loads
+  __shared__ __align__(16) float qk[TC][256]; __shared__ float vv[TC][CPB], bb[TC][2], dd[TC][3];  // dd: decay, beta, k.q
+  const uint32_t NVH = gridDim.x / BPH, NKH = pc.u1, KD = 128 * NKH, VD = 128 * NVH, C = 2 * KD + VD, T = pc.u0, tid = threadIdx.x;
+  const uint32_t h = blockIdx.x / BPH, lane = tid & 31, sl = lane % LPC, jb = (blockIdx.x % BPH) * CPB, cl = ((tid >> 5) * GPW + lane / LPC) * NCL, kh = h % NKH;
+  const float* X = ptr<const float>(pc.a[0]); const float* BA = ptr<const float>(pc.a[1]); const float* P = ptr<const float>(pc.a[2]);
+  float* St = ptr<float>(pc.a[4]); float* O = ptr<float>(pc.a[5]);
+  float s[NCL][R];
+#pragma unroll
+  for (int c = 0; c < NCL; c++)
+#pragma unroll
+    for (int m = 0; m < R; m++) s[c][m] = St[((size_t)h * 128 + R * sl + m) * 128 + jb + cl + c];
+  const float dt = P[h], A = P[NVH + h];
+  for (uint32_t t0 = 0; t0 < T; t0 += TC) {
+    const uint32_t n = min((uint32_t)TC, T - t0);
+    __syncthreads();  // previous chunk consumed
+    for (uint32_t i = tid; i < n * 256; i += 128) { const uint32_t t = i / 256, e = i % 256; qk[t][e] = X[(size_t)(t0 + t) * C + (e < 128 ? kh * 128 + e : KD + kh * 128 + e - 128)]; }
+    for (uint32_t i = tid; i < n * CPB; i += 128) vv[i / CPB][i % CPB] = X[(size_t)(t0 + i / CPB) * C + 2 * KD + h * 128 + jb + i % CPB];
+    if (tid < 2 * n) bb[tid / 2][tid % 2] = tid % 2 ? BA[pc.u2 + (t0 + tid / 2) * NVH + h] : BA[(t0 + tid / 2) * NVH + h];
+    __syncthreads();
+    for (uint32_t t = tid >> 5; t < n; t += 4) {  // per-token scalars, off the recurrence's critical path
+      float kq = 0; for (uint32_t e = lane; e < 128; e += 32) kq += qk[t][e] * qk[t][128 + e];
+      kq = warp_sum(kq);
+      if (lane == 0) { const float aa = bb[t][1] + dt; dd[t][0] = expf((aa > 20.f ? aa : log1pf(expf(aa))) * A); dd[t][1] = 1.f / (1.f + expf(-bb[t][0])); dd[t][2] = kq; }
+    }
+    __syncthreads();
+    for (uint32_t t = 0; t < n; t++) {
+      float qf[R], kf[R];
+#pragma unroll
+      for (int m = 0; m < R; m += 4) {
+        const float4 a = *(const float4*)&qk[t][R * sl + m], b = *(const float4*)&qk[t][128 + R * sl + m];
+        qf[m] = a.x; qf[m + 1] = a.y; qf[m + 2] = a.z; qf[m + 3] = a.w; kf[m] = b.x; kf[m + 1] = b.y; kf[m + 2] = b.z; kf[m + 3] = b.w;
+      }
+      const float decay = dd[t][0], beta = dd[t][1], kq = dd[t][2];
+      float sk[NCL], sq[NCL];
+#pragma unroll
+      for (int c = 0; c < NCL; c++) {
+        sk[c] = 0; sq[c] = 0;
+#pragma unroll
+        for (int m = 0; m < R; m++) { sk[c] += s[c][m] * kf[m]; sq[c] += s[c][m] * qf[m]; }
+      }
+#pragma unroll
+      for (int o = LPC / 2; o; o >>= 1)
+#pragma unroll
+        for (int c = 0; c < NCL; c++) { sk[c] += __shfl_xor_sync(~0u, sk[c], o); sq[c] += __shfl_xor_sync(~0u, sq[c], o); }
+#pragma unroll
+      for (int c = 0; c < NCL; c++) {
+        const float delta = (vv[t][cl + c] - decay * sk[c]) * beta;
+#pragma unroll
+        for (int m = 0; m < R; m++) s[c][m] = s[c][m] * decay + kf[m] * delta;
+        if (sl == 0) O[(size_t)(t0 + t) * VD + h * 128 + jb + cl + c] = (decay * sq[c] + delta * kq) * 0.08838834764831845f;
+      }
+    }
+  }
+  if (!pc.u3)
+#pragma unroll
+    for (int c = 0; c < NCL; c++)
+#pragma unroll
+      for (int m = 0; m < R; m++) St[((size_t)h * 128 + R * sl + m) * 128 + jb + cl + c] = s[c][m];
+}
+// Gated RMS norm per (token, value head), in place on a5 [T][VD]: o * rsqrt(mean o^2 + eps) * w * silu(z). Grid (NVH, T).
+static __global__ void __launch_bounds__(128) k_gdn_norm(PC pc) {
+  pdl_trigger(); pdl_wait();
+  __shared__ float red[4];
+  const uint32_t NVH = gridDim.x, VD = 128 * NVH, j = threadIdx.x; const size_t i = (size_t)blockIdx.y * VD + blockIdx.x * 128 + j;
+  float* O = ptr<float>(pc.a[5]); const float o = O[i], ss = warp_sum(o * o); if ((j & 31) == 0) red[j >> 5] = ss;
+  __syncthreads();
+  const float z = ptr<const float>(pc.a[3])[i], nw = ptr<const float>(pc.a[2])[2 * NVH + j];
+  O[i] = o * rsqrtf((red[0] + red[1] + red[2] + red[3]) / 128.f + pc.f0) * nw * z / (1.f + expf(-z));
 }
 
 // ---- greedy pick: a0 logits, u0 vocab. Records the token in state (a7) and its host mirror (a2), advances pos.

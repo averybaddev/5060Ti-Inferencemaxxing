@@ -1,5 +1,6 @@
 // OpenAI-compatible HTTP server (Step 6, ported from 6400LLMaxxing). Built into ours-server only (OURS_SERVER), included by engine.cu.
-// Tokenizer and chat template come from libllama (vocabulary only, no weights); HTTP is cpp-httplib, JSON nlohmann.
+// Tokenizer from libllama (vocabulary only, no weights), chat template from libllama-common (Jinja, as llama-server; template
+// text is tokenized with special tokens, user text without); HTTP is cpp-httplib, JSON nlohmann.
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 //   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
@@ -9,6 +10,8 @@
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "llama.h"
+#include "chat.h"  // llama.cpp common: the model's Jinja chat template, rendered exactly as llama-server does
+#undef die  // common.h's macro would shadow the engine's die()
 #include <mutex>
 using json = nlohmann::json;
 
@@ -31,22 +34,31 @@ struct Vocab {
     char buf[256]; int n = llama_token_to_piece(v, t, buf, sizeof buf, 0, false);
     return n > 0 ? std::string(buf, n) : std::string();
   }
-  std::string chat(const json& msgs) {  // throws on bad input (caught -> 400)
-    std::vector<std::string> roles, texts;
+  common_chat_templates_ptr tmpls;
+  // Renders messages with the model's chat template (thinking on unless chat_template_kwargs.enable_thinking is false) and
+  // tokenizes it; text = the rendered prompt. Throws on bad input (caught -> 400).
+  std::vector<int32_t> chat(const json& msgs, bool thinking, std::string& text) {
+    if (!tmpls) tmpls = common_chat_templates_init(m, "");
+    common_chat_templates_inputs in; in.use_jinja = true; in.add_generation_prompt = true; in.enable_thinking = thinking;
+    if (!msgs.is_array()) throw std::runtime_error("messages must be an array");
     for (auto& mm : msgs) {
-      roles.push_back(mm.at("role").get<std::string>());
-      const json& c = mm.at("content"); std::string t;
-      if (c.is_string()) t = c.get<std::string>();
-      else if (c.is_array()) { for (auto& part : c) if (part.value("type", "") == "text") t += part.value("text", ""); }
+      common_chat_msg cm; cm.role = mm.at("role").get<std::string>();
+      const json& c = mm.at("content");
+      if (c.is_string()) cm.content = c.get<std::string>();
+      else if (c.is_array()) { for (auto& part : c) if (part.value("type", "") == "text") cm.content += part.value("text", ""); }
       else if (!c.is_null()) throw std::runtime_error("content must be a string or an array of parts");
-      texts.push_back(t);
+      in.messages.push_back(cm);
     }
-    std::vector<llama_chat_message> cm;
-    for (size_t i = 0; i < roles.size(); i++) cm.push_back({roles[i].c_str(), texts[i].c_str()});
-    int n = llama_chat_apply_template(tmpl.c_str(), cm.data(), cm.size(), true, nullptr, 0);
-    if (n < 0) throw std::runtime_error("chat template not supported");
-    std::string out(n, '\0'); llama_chat_apply_template(tmpl.c_str(), cm.data(), cm.size(), true, out.data(), n);
-    return out;
+    common_chat_params p = common_chat_templates_apply(tmpls.get(), in);
+    std::vector<int32_t> toks; text.clear(); bool first = true;
+    for (auto& part : p.prompt.parts) {
+      text += part.text;
+      int n = -llama_tokenize(v, part.text.data(), part.text.size(), nullptr, 0, first, !part.is_input);
+      std::vector<int32_t> t(std::max(n, 0));
+      if (n > 0 && llama_tokenize(v, part.text.data(), part.text.size(), t.data(), n, first, !part.is_input) != n) throw std::runtime_error("tokenize failed");
+      toks.insert(toks.end(), t.begin(), t.end()); first = false;
+    }
+    return toks;
   }
   bool eog(int32_t t) { return llama_vocab_is_eog(v, t); }
 };
@@ -144,12 +156,13 @@ static int serve(Engine& e, int argc, char** argv) {
     auto fail = [&](int code, const std::string& msg) {
       res.status = code; res.set_content(json{{"error", {{"message", msg}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
     };
-    json body; std::string text;
+    json body; std::string text; std::vector<int32_t> prompt;
     try {
       body = json::parse(req.body);
-      text = chat ? vocab.chat(body.at("messages")) : body.at("prompt").get<std::string>();
+      bool thinking = true;
+      if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) thinking = body["chat_template_kwargs"]["enable_thinking"].get<bool>();
+      if (chat) prompt = vocab.chat(body.at("messages"), thinking, text); else { text = body.at("prompt").get<std::string>(); prompt = vocab.tokenize(text); }
     } catch (const std::exception& ex) { return fail(400, std::string("bad request: ") + ex.what()); }
-    std::vector<int32_t> prompt = vocab.tokenize(text);
     uint32_t room = e.maxctx > prompt.size() + Engine::VT ? e.maxctx - prompt.size() - Engine::VT : 0;
     if (prompt.empty() || room == 0) return fail(400, "prompt is empty or does not fit the context (" + std::to_string(e.maxctx) + " tokens)");
     uint32_t maxt = room;
