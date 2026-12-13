@@ -183,7 +183,7 @@ static int thinktest() {
 
 static int serve(Engine& e, int argc, char** argv) {
   std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek"; int port = 8090; int spec = -1;
-X
+  double d_temp = 0.8, d_top_p = 0.95, d_min_p = 0.05; int d_top_k = 40; long long d_seed = -1;  // llama-server's defaults
   for (int i = 3; i + 1 < argc; i += 2) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
