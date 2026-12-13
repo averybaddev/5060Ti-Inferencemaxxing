@@ -190,7 +190,20 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
 // Block h: [0, NH) query heads, [NH, NH+NKV) key heads (optional RMSNorm, then RoPE), [NH+NKV, NH+2NKV) value heads (copied).
 // a0 q, a1 k, a2 v, a3 q_norm w, a4 k_norm w, a5 K cache, a6 V cache (this layer: [kvh][ctx][HD] halves), a8 rope freq per pair.
 // u0 max ctx, u1 NH, u2 NKV, u3 flags (1 NEOX, 2 QK norm); f0 eps, f1 rope magnitude. Block y = row (position state[1] + y).
-template <int HD, int NROT, int QS>
+// KV8: int8 [kvh][ctx][HD], then f16 scales [kvh][ctx][HD / 32] (absmax / 127 per 32 dims) right after the int8 block.
+// All 32 lanes of a warp hold the 32 dims of one scale group (lane = dim % 32).
+template <int HD, bool KV8>
+__device__ __forceinline__ void kvstore(uint64_t base, uint32_t ctx, uint32_t nkvh, size_t row, uint32_t d, float y) {
+  if (!KV8) { ptr<__half>(base)[row * HD + d] = __float2half(y); return; }
+  float sc = warp_max(fabsf(y)) / 127.f;
+  int q = __float2int_rn(y * (sc > 0 ? 1.f / sc : 0.f));
+  uint32_t w = (uint32_t)(q & 0xFF) << (8 * (d & 3));
+  w |= __shfl_xor_sync(~0u, w, 1); w |= __shfl_xor_sync(~0u, w, 2);
+  if ((d & 3) == 0) ptr<uint32_t>(base)[row * (HD / 4) + d / 4] = w;
+  if ((d & 31) == 0) ptr<__half>(base + (uint64_t)nkvh * ctx * HD)[row * (HD / 32) + d / 32] = __float2half(sc);
+}
+
+template <int HD, int NROT, int QS, bool KV8>
 __global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
   pdl_trigger(); pdl_wait();
   __shared__ float t[HD], red[HD / 32];
@@ -198,7 +211,7 @@ __global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
   const uint32_t pos = ptr<uint32_t>(pc.a[7])[1] + tr;
   if (h >= NH + NKV) {
     uint32_t kv = h - NH - NKV;
-    ptr<__half>(pc.a[6])[((size_t)kv * ctx + pos) * HD + d] = __float2half(ptr<float>(pc.a[2])[(tr * NKV + kv) * HD + d]);
+    kvstore<HD, KV8>(pc.a[6], ctx, NKV, (size_t)kv * ctx + pos, d, ptr<float>(pc.a[2])[(tr * NKV + kv) * HD + d]);
     return;
   }
   const bool isq = h < NH;
@@ -221,14 +234,29 @@ __global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
   float c = cosf(ang) * pc.f1, s = sinf(ang) * pc.f1, o = t[partner];
   float y = d >= NROT ? x : lo ? x * c - o * s : o * s + x * c;
   if (isq) src[idx] = y;
-  else ptr<__half>(pc.a[5])[((size_t)(h - NH) * ctx + pos) * HD + d] = __float2half(y);
+  else kvstore<HD, KV8>(pc.a[5], ctx, NKV, (size_t)(h - NH) * ctx + pos, d, y);
 }
 
 // ---- flash-decoding attention, part 1 (head dim 128, f16 KV) ----
 // Block = (split, KV head), serving its G query heads. a0 q [rows][NH][128], a1 K cache, a2 V cache, a3 partial O [rows][S][NH][128],
 // a4 partial (max, sum) [rows][S][NH], u0 max ctx, u1 NH, u2 NKV, u3 max chunk (shared scores stride). Block y = row t.
 constexpr uint32_t SPLITS = 16, MINCH = 96;
-template <int G>
+// 8 dims (lane's slice i of a 128-dim row) as floats; KV8: int8 values, scale returned separately (applied per 8-dim piece)
+template <bool KV8>
+__device__ __forceinline__ void kv8dims(uint64_t base, uint32_t ctx, uint32_t nkvh, size_t row, uint32_t i, float* f, float& sc) {
+  if (!KV8) {
+    uint4 k = ptr<const uint4>(base)[row * 16 + i]; const __half2* kh = (const __half2*)&k;
+#pragma unroll
+    for (int e = 0; e < 4; e++) { float2 t = __half22float2(kh[e]); f[2 * e] = t.x; f[2 * e + 1] = t.y; }
+    sc = 1.f; return;
+  }
+  uint2 k = ptr<const uint2>(base)[row * 16 + i];
+#pragma unroll
+  for (int e = 0; e < 4; e++) { f[e] = (float)(int8_t)(k.x >> (8 * e)); f[4 + e] = (float)(int8_t)(k.y >> (8 * e)); }
+  sc = __half2float(ptr<const __half>(base + (uint64_t)nkvh * ctx * 128)[row * 4 + i / 4]);
+}
+
+template <int G, bool KV8>
 __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   pdl_trigger(); pdl_wait();
   extern __shared__ float sc[];  // [G][u3]
@@ -241,17 +269,15 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   if (p0 >= p1) { if (tid < G) { ML[(hbase + tid) * 2] = -1e30f; ML[(hbase + tid) * 2 + 1] = 0; } return; }
   for (uint32_t i = tid; i < G * 32; i += 256) qv[i / 32][i % 32] = ptr<const float4>(pc.a[0])[((size_t)t * NH + kvh * G + i / 32) * 32 + i % 32];
   __syncthreads();
-  const uint4* Kc = ptr<const uint4>(pc.a[1]) + (size_t)kvh * ctx * 16;  // 16 uint4 (128 halves) per row
   const uint32_t g = tid / 16, l = tid % 16;
   for (uint32_t pb = p0; pb < p1; pb += 16) {  // 16 lanes per position, 8 dims each; whole warps iterate (shuffles below)
     const uint32_t p = pb + g; const bool ok = p < p1;
-    uint4 k = ok ? Kc[(size_t)p * 16 + l] : make_uint4(0, 0, 0, 0); const __half2* kh = (const __half2*)&k;
-    float2 k0 = __half22float2(kh[0]), k1 = __half22float2(kh[1]), k2 = __half22float2(kh[2]), k3 = __half22float2(kh[3]);
+    float kf[8], ks = 0; if (ok) kv8dims<KV8>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + p, l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
     float s[G];
 #pragma unroll
     for (int hh = 0; hh < G; hh++) {
       float4 a = qv[hh][2 * l], b = qv[hh][2 * l + 1];
-      s[hh] = k0.x * a.x + k0.y * a.y + k1.x * a.z + k1.y * a.w + k2.x * b.x + k2.y * b.y + k3.x * b.z + k3.y * b.w;
+      s[hh] = (kf[0] * a.x + kf[1] * a.y + kf[2] * a.z + kf[3] * a.w + kf[4] * b.x + kf[5] * b.y + kf[6] * b.z + kf[7] * b.w) * ks;
     }
 #pragma unroll
     for (int hh = 0; hh < G; hh++) {
@@ -270,15 +296,13 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   }
   __syncthreads();
   const uint32_t c = tid / 16, r = tid % 16;  // dims 8c..8c+7 of rows p0 + r, p0 + r + 16, ...
-  const uint4* Vc = ptr<const uint4>(pc.a[2]) + (size_t)kvh * ctx * 16;
   float o[G][8];
 #pragma unroll
   for (int hh = 0; hh < G; hh++) for (int e = 0; e < 8; e++) o[hh][e] = 0;
   for (uint32_t p = p0 + r; p < p1; p += 16) {
-    uint4 v = Vc[(size_t)p * 16 + c]; const __half2* vh = (const __half2*)&v; float vf[8];
-    for (int e = 0; e < 4; e++) { float2 f = __half22float2(vh[e]); vf[2 * e] = f.x; vf[2 * e + 1] = f.y; }
+    float vf[8], vs; kv8dims<KV8>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + p, c, vf, vs);
 #pragma unroll
-    for (int hh = 0; hh < G; hh++) { float wgt = sc[hh * MC + p - p0]; for (int e = 0; e < 8; e++) o[hh][e] += wgt * vf[e]; }
+    for (int hh = 0; hh < G; hh++) { float wgt = sc[hh * MC + p - p0] * vs; for (int e = 0; e < 8; e++) o[hh][e] += wgt * vf[e]; }
   }
 #pragma unroll
   for (int hh = 0; hh < G; hh++) {

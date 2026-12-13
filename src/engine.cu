@@ -99,7 +99,8 @@ struct Engine {
   std::map<std::string, Kern> P;
   cudaStream_t stream; cudaGraphExec_t gexec = nullptr;
   size_t used = 0;
-  uint64_t kvbytes() const { return (uint64_t)NKV * maxctx * HD * 2; }
+  bool kv8 = getenv("OURS_KV8") && atoi(getenv("OURS_KV8"));  // int8 KV cache with an f16 scale per 32 dims
+  uint64_t kvbytes() const { return (uint64_t)NKV * maxctx * (kv8 ? HD + HD / 16 : HD * 2); }
   uint64_t place(size_t n) { size_t o = used; used = (used + n + 255) / 256 * 256; return (uint64_t)dw + o; }
   uint8_t* hostp(uint64_t a) { return hw.data() + (a - (uint64_t)dw); }
   bool writing() const { return !hw.empty(); }
@@ -207,7 +208,7 @@ struct Engine {
     CK(cudaHostAlloc(&state, (maxctx + 8) * 4, cudaHostAllocMapped)); memset(state, 0, (maxctx + 8) * 4);
     uint32_t* hs; CK(cudaHostGetDevicePointer(&hs, state, 0)); hstate_a = (uint64_t)hs;
     CK(cudaHostAlloc(&logits_h, (size_t)NV * 4, 0));
-    fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u)\n", total / 1048576.0, 2.0 * NL * kvbytes() / 1048576.0, maxctx);
+    fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u%s)\n", total / 1048576.0, 2.0 * NL * kvbytes() / 1048576.0, maxctx, kv8 ? ", int8" : "");
   }
 
   static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : "q4k"; }
@@ -230,9 +231,12 @@ struct Engine {
     for (auto& y : L) { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); use(y.gate, 2); use(y.down, 1); }
     use(head, 0);
     reg("embed", embd.type == GGML_Q6_K ? (const void*)k_embed<GGML_Q6_K> : (const void*)k_embed<GGML_Q4_K>, 256);
-    reg("qk_rope", (const void*)k_qk_rope<128, 128, 128>, 128);
+    reg("qk_rope", kv8 ? (const void*)k_qk_rope<128, 128, 128, true> : (const void*)k_qk_rope<128, 128, 128, false>, 128);
     uint32_t G = NH / NKV, mc = std::max(maxctx / SPLITS, MINCH);
-    const void* as = G == 1 ? (const void*)k_attn_split<1> : G == 2 ? (const void*)k_attn_split<2> : G == 4 ? (const void*)k_attn_split<4> : G == 8 ? (const void*)k_attn_split<8> : nullptr;
+    const void* as = nullptr;
+#define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true> : (const void*)k_attn_split<GG, false>;
+    AS(1) AS(2) AS(4) AS(8)
+#undef AS
     if (!as) die("query heads per KV head must be 1, 2, 4 or 8");
     reg("attn_split", as, 256, (size_t)G * mc * 4); attn_mc = mc;
     reg("attn_merge", (const void*)k_attn_merge<128>, 128);
@@ -341,6 +345,7 @@ int main(int argc, char** argv) {
     printf("{\"positions\": %d, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", n, (double)top1 / n, kl_sum / n, kl_max, maxdiff);
   } else if (cmd == "bench") {
     uint32_t np = atoi(argv[3]), ng = atoi(argv[4]);
+    if (np + ng + 8 > e.maxctx) die("n_prompt + n_gen > context (set OURS_CTX)");
     for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);  // context depth np (no batched prefill yet)
     e.steps(4);
     double t = now(); e.steps(ng); double dt = now() - t;
