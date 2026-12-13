@@ -307,7 +307,7 @@ struct Engine {
     if (!hybrid) { AP(1) AP(2) AP(3) AP(4) AP(8) }
 #undef AP
     if (!hybrid) reg("attn_prefill", ap, 32 * G * AWT, attn_smem());  // head dim 128 only: Qwen3.5 prefills with decode attention
-    reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 32 * QW); reg("quant_rows", (const void*)k_quant_rows, 256);
+    reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 256); reg("quant_rows", (const void*)k_quant_rows, 256);
   }
   uint32_t attn_mc = 0;
 
@@ -580,8 +580,8 @@ struct Engine {
     if (trace) { fprintf(stderr, "%s (%u x %u) ...", n.c_str(), groups, gy); CK(cudaStreamSynchronize(stream)); fprintf(stderr, " ok\n"); }
   }
   void quant(uint64_t in, uint64_t normw, uint32_t K, uint32_t rows = 1) {  // -> x8 / xd / xs (normw = 0: no norm)
-    if (K > 32 * QW * QMAXG || K % 32) die("k_quant: K too large (raise QMAXG) or not a multiple of 32");
-    PC p{}; p.a[0] = x8; p.a[1] = xd; p.a[2] = xs; p.a[4] = in; p.a[5] = normw; p.u0 = K; p.f0 = eps; dispatch("quant", 1, p, rows);
+    if (K % 32) die("k_quant: K must be a multiple of 32");
+    PC p{}; p.a[0] = x8; p.a[1] = xd; p.a[2] = xs; p.a[4] = in; p.a[5] = normw; p.u0 = K; p.f0 = eps; dispatch("quant", (K / 32 + 7) / 8, p, rows);
   }
   // on the last quant(): mode 0: out = W x; 1: out += W x; 2: out = silu(W x) * (W2 x)
   void mv(const Mat& m, int mode, uint64_t out, const Mat* m2 = nullptr) {

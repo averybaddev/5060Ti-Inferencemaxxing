@@ -86,33 +86,28 @@ __device__ __forceinline__ void quant32(float v, int lane, int8_t* x8, float* xd
   if ((lane & 15) == 0) xs[i / 16] = d * s;
   if (lane == 0) xd[i / 32] = d;
 }
-constexpr int QW = 32, QMAXG = 576 / QW;  // warps; groups of 32 per warp: K <= 32 * QW * QMAXG = 18432
-static __global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
+constexpr int QW = 32, QMAXG = 576 / QW;  // (old single-block layout: K <= 32 * QW * QMAXG = 18432)
+// Decode quantizer, many blocks: warp w of block b quantizes group 8 b + w (32 values) of row y = blockIdx.y. With a norm
+// (a5 != 0), every block first takes the sum of squares of the whole row itself (K floats from L2, loaded together with
+// its own group), so no block waits for another. a4 in, a5 norm weight, a0 x8, a1 d, a2 xs16; u0 K, f0 eps.
+static __global__ void __launch_bounds__(256) k_quant(PC pc) {
   pdl_trigger(); pdl_wait();
-  const uint32_t K = pc.u0, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
-  if (pc.u2) {  // u2 split-K partials of the GEMM that wrote X (at a8, [u2][T][K]): X += them first
-    for (uint32_t i = threadIdx.x * 4; i < K; i += 1024) {
-      float4 v = *(float4*)(X + i);
-      for (uint32_t z = 0; z < pc.u2; z++) { float4 p = *(const float4*)(ptr<float>(pc.a[8]) + ((size_t)z * pc.u1 + y) * K + i); v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w; }
-      *(float4*)(X + i) = v;
-    }
-    __syncthreads();
-  }
-  __shared__ float red[32];
-  float v[QMAXG], ss = 0;  // one read of the input, kept in registers through the norm
-#pragma unroll
-  for (int j = 0; j < QMAXG; j++) { uint32_t g = warp + QW * j; v[j] = g < K / 32 ? X[g * 32 + lane] : 0.f; ss += v[j] * v[j]; }
+  __shared__ float red[8];
+  const uint32_t K = pc.u0, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = blockIdx.x * 8 + warp;
+  const float* X = ptr<const float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<const float>(pc.a[5]);
+  float v = g < K / 32 ? X[g * 32 + lane] : 0.f;
   if (G) {
+    float ss = 0;
+    for (uint32_t i = threadIdx.x * 4; i < K; i += 1024) { const float4 a = *(const float4*)(X + i); ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w; }
     ss = warp_sum(ss); if (lane == 0) red[warp] = ss;
     __syncthreads();
-    float sc = rsqrtf(warp_sum(lane < QW ? red[lane] : 0.f) / K + pc.f0);
+    float t = 0;
 #pragma unroll
-    for (int j = 0; j < QMAXG; j++) { uint32_t g = warp + QW * j; if (g < K / 32) v[j] *= sc * G[g * 32 + lane]; }
+    for (int w = 0; w < 8; w++) t += red[w];
+    if (g < K / 32) v *= rsqrtf(t / K + pc.f0) * G[g * 32 + lane];
   }
-  int8_t* x8 = ptr<int8_t>(pc.a[0]) + (size_t)y * K; float* xd = ptr<float>(pc.a[1]) + (size_t)y * (K / 32); float* xs = ptr<float>(pc.a[2]) + (size_t)y * (K / 16);
-#pragma unroll
-  for (int j = 0; j < QMAXG; j++) { uint32_t g = warp + QW * j; if (g < K / 32) quant32(v[j], lane, x8, xd, xs, g * 32 + lane); }
+  if (g >= K / 32) return;
+  quant32(v, lane, ptr<int8_t>(pc.a[0]) + (size_t)y * K, ptr<float>(pc.a[1]) + (size_t)y * (K / 32), ptr<float>(pc.a[2]) + (size_t)y * (K / 16), g * 32 + lane);
 }
 
 // Prefill rows: one 256-thread block per row, same output as k_quant. a4 in [T][K], a5 norm weight (0: none),
