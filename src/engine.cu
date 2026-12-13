@@ -236,7 +236,7 @@ struct Engine {
     if (!as) die("query heads per KV head must be 1, 2, 4 or 8");
     reg("attn_split", as, 256, (size_t)G * mc * 4); attn_mc = mc;
     reg("attn_merge", (const void*)k_attn_merge<128>, 128);
-    reg("argmax", (const void*)k_argmax, 1024); reg("quant", (const void*)k_quant, 1024);
+    reg("argmax", (const void*)k_argmax, 1024); reg("quant", (const void*)k_quant, 32 * QW);
   }
   uint32_t attn_mc = 0;
 
@@ -255,6 +255,7 @@ struct Engine {
     if (trace) { fprintf(stderr, "%s (%u x %u) ...", n.c_str(), groups, gy); CK(cudaStreamSynchronize(stream)); fprintf(stderr, " ok\n"); }
   }
   void quant(uint64_t in, uint64_t normw, uint32_t K, uint32_t rows = 1) {  // -> x8 / xd / xs (normw = 0: no norm)
+    if (K > 32 * QW * QMAXG || K % 32) die("k_quant: K too large (raise QMAXG) or not a multiple of 32");
     PC p{}; p.a[0] = x8; p.a[1] = xd; p.a[2] = xs; p.a[4] = in; p.a[5] = normw; p.u0 = K; p.f0 = eps; dispatch("quant", 1, p, rows);
   }
   // on the last quant(): mode 0: out = W x; 1: out += W x; 2: out = silu(W x) * (W2 x)
@@ -291,8 +292,8 @@ struct Engine {
       dispatch("qk_rope", NH + 2 * NKV, r);
       PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc;
       dispatch("attn_split", NKV * SPLITS, a);
-      dispatch("attn_merge", NH, a);
-      quant(att, 0, NH * HD); mv(y.o, 1, x);
+      PC mg = a; mg.a[0] = x8; mg.a[1] = xd; mg.a[2] = xs; dispatch("attn_merge", NH, mg);
+      mv(y.o, 1, x);  // input quantized by attn_merge
       quant(x, y.ffn_norm, D); mv(y.gate, 2, ffn, &y.up);
       quant(ffn, 0, F); mv(y.down, 1, x);
     }

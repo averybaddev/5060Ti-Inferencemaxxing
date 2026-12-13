@@ -61,29 +61,33 @@ __global__ void __launch_bounds__(256) k_embed(PC pc) {
 // ---- int8 activations: x8 = round(v / d) per 32 values, d = absmax / 127, xs = d * sum per 16 (llama.cpp's q8_1, plus
 // the per-16 sums the Q4_K mins need). NORM: v = rmsnorm(x) * w. a4 in [rows][K], a5 norm weight, a0 x8, a1 d, a2 xs16,
 // u0 = K, f0 eps. One block per row (block y).
-__global__ void __launch_bounds__(1024) k_quant(PC pc) {
+__device__ __forceinline__ void quant32(float v, int lane, int8_t* x8, float* xd, float* xs, uint32_t i) {  // lane = value i % 32
+  float d = warp_max(fabsf(v)) / 127.f;
+  int q = __float2int_rn(v * (d > 0 ? 1.f / d : 0.f));
+  x8[i] = (int8_t)q;
+  float s = (float)q; for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  if ((lane & 15) == 0) xs[i / 16] = d * s;
+  if (lane == 0) xd[i / 32] = d;
+}
+constexpr int QW = 32, QMAXG = 576 / QW;  // warps; groups of 32 per warp: K <= 32 * QW * QMAXG = 18432
+__global__ void __launch_bounds__(32 * QW) k_quant(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t K = pc.u0, y = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const float* X = ptr<float>(pc.a[4]) + (size_t)y * K; const float* G = ptr<float>(pc.a[5]);
-  __shared__ float red[32]; __shared__ float scale;
-  float sc = 1.f;
+  __shared__ float red[32];
+  float v[QMAXG], ss = 0;  // one read of the input, kept in registers through the norm
+#pragma unroll
+  for (int j = 0; j < QMAXG; j++) { uint32_t g = warp + QW * j; v[j] = g < K / 32 ? X[g * 32 + lane] : 0.f; ss += v[j] * v[j]; }
   if (G) {
-    float ss = 0; for (uint32_t i = threadIdx.x; i < K; i += 1024) { float v = X[i]; ss += v * v; }
     ss = warp_sum(ss); if (lane == 0) red[warp] = ss;
     __syncthreads();
-    if (warp == 0) { float t = warp_sum(red[lane]); if (lane == 0) scale = rsqrtf(t / K + pc.f0); }
-    __syncthreads(); sc = scale;
+    float sc = rsqrtf(warp_sum(lane < QW ? red[lane] : 0.f) / K + pc.f0);
+#pragma unroll
+    for (int j = 0; j < QMAXG; j++) { uint32_t g = warp + QW * j; if (g < K / 32) v[j] *= sc * G[g * 32 + lane]; }
   }
   int8_t* x8 = ptr<int8_t>(pc.a[0]) + (size_t)y * K; float* xd = ptr<float>(pc.a[1]) + (size_t)y * (K / 32); float* xs = ptr<float>(pc.a[2]) + (size_t)y * (K / 16);
-  for (uint32_t g = warp; g < K / 32; g += 32) {
-    uint32_t i = g * 32 + lane; float v = X[i]; if (G) v *= sc * G[i];
-    float d = warp_max(fabsf(v)) / 127.f;
-    int q = __float2int_rn(v * (d > 0 ? 1.f / d : 0.f));
-    x8[i] = (int8_t)q;
-    float s = (float)q; for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-    if ((lane & 15) == 0) xs[i / 16] = d * s;
-    if (lane == 0) xd[g] = d;
-  }
+#pragma unroll
+  for (int j = 0; j < QMAXG; j++) { uint32_t g = warp + QW * j; if (g < K / 32) quant32(v[j], lane, x8, xd, xs, g * 32 + lane); }
 }
 
 // ---- decode matvec: out = W x for one token, int8 x (k_quant) + dp4a ----
@@ -298,7 +302,9 @@ __global__ void __launch_bounds__(HD) k_attn_merge(PC pc) {
     float m = ML[((t * SPLITS + s) * NH + h) * 2]; if (m <= -1e29f) continue;
     float wgt = expf(m - gm); num += wgt * O[((size_t)(t * SPLITS + s) * NH + h) * HD + d]; den += wgt * ML[((t * SPLITS + s) * NH + h) * 2 + 1];
   }
-  ptr<float>(pc.a[5])[((size_t)t * NH + h) * HD + d] = num / den;
+  const float y = num / den; const size_t i = ((size_t)t * NH + h) * HD + d;
+  ptr<float>(pc.a[5])[i] = y;
+  if (pc.a[0]) quant32(y, d & 31, ptr<int8_t>(pc.a[0]), ptr<float>(pc.a[1]), ptr<float>(pc.a[2]), i);  // o-proj input, no k_quant
 }
 
 // ---- greedy pick: a0 logits, u0 vocab. Records the token in state (a7) and its host mirror (a2), advances pos.
