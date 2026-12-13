@@ -244,8 +244,8 @@ struct Engine {
 #define AP(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true> : (const void*)k_attn_prefill<GG, false>;
     AP(1) AP(2) AP(4) AP(8)
 #undef AP
-    reg("attn_prefill", ap, 32 * G);
-    reg("argmax", (const void*)k_argmax, 1024); reg("quant", (const void*)k_quant, 32 * QW); reg("quant_rows", (const void*)k_quant_rows, 256);
+    reg("attn_prefill", ap, 32 * G * AWT, attn_smem());
+    reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 32 * QW); reg("quant_rows", (const void*)k_quant_rows, 256);
   }
   uint32_t attn_mc = 0;
 
@@ -301,8 +301,13 @@ struct Engine {
     p.a[8] = PG; pend = split - 1;
     dispatch(gk(m, add), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM, split);
   }
-  void set_state(uint32_t word, const uint32_t* w, uint32_t n) {  // GPU state words (and the host mirror)
-    memcpy(state + word, w, n * 4); CK(cudaMemcpyAsync(dstate + word, state + word, n * 4, cudaMemcpyHostToDevice, stream));
+  // GPU state words (and the host mirror). One word goes through a kernel parameter: an async copy reads its pinned source
+  // only when the stream reaches it, after later micro-batches have rewritten it (positions of micro-batch 3+ were wrong).
+  // Longer runs (prompt tokens) are only written once per position before the prefill's final sync.
+  void set_state(uint32_t word, const uint32_t* w, uint32_t n) {
+    memcpy(state + word, w, n * 4);
+    if (n == 1) { PC p{}; p.u0 = word; p.u1 = w[0]; dispatch("setw", 1, p); return; }
+    CK(cudaMemcpyAsync(dstate + word, state + word, n * 4, cudaMemcpyHostToDevice, stream));
   }
   // Tokens at positions p0..p0+T-1 (T <= UB). last: then the LM head + argmax on the last row, so decode steps() continue
   // from position p0 + T exactly as after feed().
@@ -327,7 +332,7 @@ struct Engine {
         }
       } else {
         PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = T;
-        dispatch("attn_prefill", NKV, a, (T + 15) / 16);
+        dispatch("attn_prefill", NKV, a, (T + 16 * AWT - 1) / (16 * AWT));
       }
       quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D, ksplit);
       quant_rows(PX, y.ffn_norm, D, T); gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F);
@@ -430,7 +435,7 @@ int main(int argc, char** argv) {
   CK(cudaSetDevice(0)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0)); nsm = pr.multiProcessorCount;
   if (!strstr(pr.name, "5060 Ti")) fprintf(stderr, "warning: tuned for the RTX 5060 Ti, running on %s\n", pr.name);
   Engine e; double t0 = now();
-  e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096); e.pipelines(); e.record(cmd == "check");
+  e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096); e.pipelines(); e.record(cmd == "check" || cmd == "pfcmp");  // with the logits copy to the host
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
 
   if (cmd == "check") {
@@ -459,6 +464,25 @@ int main(int argc, char** argv) {
     }
     n -= skipped;
     printf("{\"positions\": %d, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", n, (double)top1 / n, kl_sum / n, kl_max, maxdiff);
+  } else if (cmd == "pfcmp") {  // ours pfcmp <model> <tokens.bin> <n>: prefill vs decode logits, last 64 of n positions
+    FILE* f = fopen(argv[3], "rb"); if (!f) die("no tokens file");
+    std::vector<int32_t> toks(1 << 20); toks.resize(fread(toks.data(), 4, toks.size(), f)); fclose(f);
+    const int n = std::min<int>(argc > 4 ? atoi(argv[4]) : 2048, toks.size()), lb = (n - 1) / Engine::UB * Engine::UB, nr = std::min(Engine::LOGROWS, (uint32_t)(n - lb)), nv = e.NV;
+    if (n + 8 > (int)e.maxctx) die("n > context (set OURS_CTX)");
+    e.prefill(toks.data(), n, 0, false);
+    std::vector<float> pf(e.pf_logits(n - lb - nr, nr), e.pf_logits(n - lb - nr, nr) + (size_t)nr * nv);
+    int top1 = 0, nn = 0; double kl_sum = 0, kl_max = 0, nll_r = 0, nll_o = 0;
+    for (int i = 0; i < n; i++) {
+      e.feed(toks[i], i); if (i < n - (int)nr) continue;
+      const float *r = e.logits_h, *o = &pf[(size_t)(i - (n - nr)) * nv];  // r: decode (f32 attention), o: prefill
+      int ar = 0, ao = 0; double mr = -1e30, mo = -1e30;
+      for (int v = 0; v < nv; v++) { if (r[v] > r[ar]) ar = v; if (o[v] > o[ao]) ao = v; mr = std::max(mr, (double)r[v]); mo = std::max(mo, (double)o[v]); }
+      double zr = 0, zo = 0; for (int v = 0; v < nv; v++) { zr += exp(r[v] - mr); zo += exp(o[v] - mo); }
+      double kl = 0; for (int v = 0; v < nv; v++) { double lpr = r[v] - mr - log(zr), lpo = o[v] - mo - log(zo); kl += exp(lpr) * (lpr - lpo); }
+      kl_sum += kl; kl_max = std::max(kl_max, kl); top1 += ar == ao;
+      if (i + 1 < n) { nll_r += -(r[toks[i + 1]] - mr - log(zr)); nll_o += -(o[toks[i + 1]] - mo - log(zo)); nn++; }
+    }
+    printf("{\"n\": %d, \"positions\": %u, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"nll_decode\": %.4f, \"nll_prefill\": %.4f}\n", n, nr, (double)top1 / nr, kl_sum / nr, kl_max, nll_r / nn, nll_o / nn);
   } else if (cmd == "pp") {  // ours pp <model> <n_prompt> [reps]: prompt processing speed (batched prefill from position 0)
     uint32_t np = atoi(argv[3]), reps = argc > 4 ? atoi(argv[4]) : 3; if (np + 8 > e.maxctx) die("n_prompt > context (set OURS_CTX)");
     std::vector<int32_t> toks(np); for (uint32_t i = 0; i < np; i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
