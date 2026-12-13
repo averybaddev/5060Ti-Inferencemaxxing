@@ -7,7 +7,10 @@ Summary, RTX 5060 Ti vs llama.cpp CUDA (b12845, best settings), same GGUF files,
   code editing 1390 tok/s vs 694, summarizing 238 vs 162, story 130 vs 120 (Qwen3-4B).
 - Q3_K / Q1_0 / Q2_0 (Qwen3-8B, Bonsai-8B, Ternary-Bonsai-8B): correct, but 5-7% behind in decode and 17-29% in
   prompt processing (they use the simpler unpacking GEMM).
-- OpenAI-compatible server (`ours-server`). Not done: Qwen3.5 (hybrid DeltaNet), dedicated low-bit GEMMs.
+- Qwen3.5 (hybrid Gated DeltaNet), Qwen3.5-0.8B: decode 515 vs 411 tok/s, pp512 23025 vs 23837, n-gram speculative
+  code_edit 1539 vs 636.
+- OpenAI-compatible server (`ours-server`, chat prompts rendered with llama.cpp's Jinja templates as llama-server does).
+  Not done: dedicated low-bit GEMMs.
 
 RTX 5060 Ti 8 GB, 198 W, stock clocks, CUDA 13.3. llama.cpp CUDA b12845 (`llama-bench -ngl 99 -fa 1`, 3 runs) vs
 ours (`build/ours pp <m> 512`, median of 3; `build/ours bench <m> 1 128`). Same GGUF files, greedy, f16 KV.
@@ -30,6 +33,16 @@ Other formats (`OURS_CTX=2048`):
 | Qwen3-8B Q3_K_S | 3531 | 2928 (83%) | 95.5 | 88.5 (93%) | 0.0008 / 0.0009 |
 | Bonsai-8B Q1_0 | 4891 | 3488 (71%) | 230.4 | 215 (93%) | 0.0001 / 0.0001 |
 | Ternary-Bonsai-8B Q2_0 | 4915 | 4047 (82%) | 151.4 | 143 (95%) | 0.0001 / 0.0001 |
+
+Qwen3.5-0.8B Q4_K_M (hybrid: 18 Gated DeltaNet + 6 gated attention layers), mean KL vs llama.cpp 0.0006 (decode),
+0.0006 (prefill), 0.0006 (verify passes + state replay), 0.0007 (int8 KV):
+
+| | llama.cpp | ours |
+|---|---|---|
+| tg128 | 411.4 | 515.3 |
+| pp512 / pp2048 | 23837 / - | 23025 / 19258 |
+| code_edit plain / best spec | 376 / 636 (ngram-mod) | 510 / 1539 (n-gram) |
+| summarize, story (ours n-gram) | | 1042, 560 |
 
 ## Quality
 `build/ours check` against llama.cpp logits (72 positions; refs from 6400LLMaxxing's dump_logits), decode and with
