@@ -46,14 +46,15 @@ struct Vocab {
     v = llama_model_get_vocab(m);
     const char* t = llama_model_chat_template(m, nullptr); tmpl = t ? t : "chatml";
   }
-  std::vector<int32_t> tokenize(const std::string& s) {
-    int n = -llama_tokenize(v, s.data(), s.size(), nullptr, 0, true, true);
+  std::vector<int32_t> tokenize(const std::string& s, bool add_special = true, bool parse_special = true) {
+    int n = -llama_tokenize(v, s.data(), s.size(), nullptr, 0, add_special, parse_special);
     std::vector<int32_t> t(std::max(n, 0));
-    if (n > 0 && llama_tokenize(v, s.data(), s.size(), t.data(), n, true, true) != n) die("tokenize failed");
+    if (n > 0 && llama_tokenize(v, s.data(), s.size(), t.data(), n, add_special, parse_special) != n) throw std::runtime_error("tokenize failed");
     return t;
   }
-  std::string piece(int32_t t) {
-    char buf[256]; int n = llama_token_to_piece(v, t, buf, sizeof buf, 0, false);
+  std::string tmpl_source() { if (!tmpls) tmpls = common_chat_templates_init(m, ""); return common_chat_templates_source(tmpls.get(), ""); }
+  std::string piece(int32_t t, bool special = false) {  // special: render control tokens (llama-server's /detokenize does)
+    char buf[256]; int n = llama_token_to_piece(v, t, buf, sizeof buf, 0, special);
     return n > 0 ? std::string(buf, n) : std::string();
   }
   common_chat_templates_ptr tmpls;
@@ -181,6 +182,53 @@ static int serve(Engine& e, int argc, char** argv) {
   }
 
   srv.Get("/health", [](const httplib::Request&, httplib::Response& res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+  // llama-server compatible: POST /tokenize {"content": string | [string | id, ...], "add_special" (false), "parse_special"
+  // (true), "with_pieces" (false)} -> {"tokens": [...]}; POST /detokenize {"tokens": [...]} -> {"content": ...}
+  auto bad = [](httplib::Response& res, const std::string& m) {
+    res.status = 400; res.set_content(json{{"error", {{"message", m}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+  };
+  srv.Post("/tokenize", [&](const httplib::Request& req, httplib::Response& res) {
+    try {
+      const json body = json::parse(req.body); json out = json::array();
+      if (body.contains("content")) {
+        const bool add = body.value("add_special", false), parse = body.value("parse_special", true), pieces = body.value("with_pieces", false);
+        std::vector<int32_t> toks; const json& c = body["content"];
+        if (c.is_string()) toks = vocab.tokenize(c.get<std::string>(), add, parse);
+        else if (c.is_array()) {
+          bool first = true;
+          for (auto& x : c) {
+            if (x.is_string()) { auto t = vocab.tokenize(x.get<std::string>(), add && first, parse); toks.insert(toks.end(), t.begin(), t.end()); }
+            else if (x.is_number_integer()) toks.push_back(x.get<int32_t>());
+            else throw std::runtime_error("content array items must be strings or token ids");
+            first = false;
+          }
+        } else throw std::runtime_error("content must be a string or an array");
+        for (int32_t t : toks) {
+          if (!pieces) { out.push_back(t); continue; }
+          const std::string p = vocab.piece(t); json pj;
+          if (utf8_whole(p) == p.size()) pj = p; else { pj = json::array(); for (unsigned char ch : p) pj.push_back((int)ch); }
+          out.push_back({{"id", t}, {"piece", pj}});
+        }
+      }
+      res.set_content(json{{"tokens", out}}.dump(), "application/json");
+    } catch (const std::exception& ex) { bad(res, std::string("bad request: ") + ex.what()); }
+  });
+  srv.Post("/detokenize", [&](const httplib::Request& req, httplib::Response& res) {
+    try {
+      const json body = json::parse(req.body); std::string out;
+      if (body.contains("tokens")) for (auto& t : body["tokens"]) { const int32_t id = t.get<int32_t>(); if (id < 0 || id >= (int32_t)e.NV) throw std::runtime_error("token id out of range"); out += vocab.piece(id, true); }
+      res.set_content(json{{"content", out}}.dump(), "application/json");
+    } catch (const std::exception& ex) { bad(res, std::string("bad request: ") + ex.what()); }
+  });
+  // GET /props (llama-server's fields that apply here): which model is loaded, context, slots, template, modalities
+  const std::string model_path = argv[2];
+  srv.Get("/props", [&, model_path](const httplib::Request&, httplib::Response& res) {
+    json j = {{"default_generation_settings", {{"n_ctx", e.maxctx}, {"params", {{"temperature", 0.0}, {"top_p", 1.0}, {"top_k", 0}}}}},
+              {"total_slots", 1}, {"model_alias", alias}, {"model_path", model_path},
+              {"modalities", {{"vision", false}, {"video", false}, {"audio", false}}},
+              {"chat_template", vocab.tmpl_source()}, {"build_info", "ours (5060Ti-Inferencemaxxing)"}, {"is_sleeping", false}};
+    res.set_content(j.dump(), "application/json");
+  });
   srv.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
     json j = {{"object", "list"}, {"data", json::array({{{"id", alias}, {"object", "model"}, {"created", (long)time(nullptr)}, {"owned_by", "ours"}}})}};
     res.set_content(j.dump(), "application/json");
