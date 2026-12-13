@@ -58,11 +58,40 @@ struct Vocab {
     return n > 0 ? std::string(buf, n) : std::string();
   }
   common_chat_templates_ptr tmpls;
-  // Renders messages with the model's chat template (thinking on unless chat_template_kwargs.enable_thinking is false) and
-  // tokenizes it; text = the rendered prompt. Throws on bad input (caught -> 400).
-  std::vector<int32_t> chat(const json& msgs, bool thinking, std::string& text) {
+  // Renders body.messages with the model's chat template and tokenizes it; text = the rendered prompt. Template options as
+  // llama-server takes them: every chat_template_kwargs key goes to the template; enable_thinking (bool) switches thinking;
+  // reasoning_effort (OpenAI field) goes to the template, checked against its levels, "none" = no thinking.
+  // Throws on bad input (caught -> 400).
+  std::vector<int32_t> chat(const json& body, std::string& text) {
     if (!tmpls) tmpls = common_chat_templates_init(m, "");
-    common_chat_templates_inputs in; in.use_jinja = true; in.add_generation_prompt = true; in.enable_thinking = thinking;
+    const json& msgs = body.at("messages");
+    common_chat_templates_inputs in; in.use_jinja = true; in.add_generation_prompt = true; in.enable_thinking = true;
+    if (body.contains("chat_template_kwargs")) {
+      if (!body["chat_template_kwargs"].is_object()) throw std::runtime_error("chat_template_kwargs must be an object");
+      for (auto& it : body["chat_template_kwargs"].items()) in.chat_template_kwargs[it.key()] = it.value().dump();
+    }
+    if (in.chat_template_kwargs.count("enable_thinking")) {
+      const std::string v = in.chat_template_kwargs["enable_thinking"];
+      if (v == "true") in.enable_thinking = true; else if (v == "false") in.enable_thinking = false;
+      else throw std::runtime_error("invalid type for \"enable_thinking\" (expected boolean)");
+    }
+    if (body.contains("reasoning_effort")) {
+      if (!body["reasoning_effort"].is_string()) throw std::runtime_error("reasoning_effort must be a string");
+      const std::string eff = body["reasoning_effort"].get<std::string>();
+      const auto caps = common_chat_templates_get_caps(tmpls.get());
+      const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>(), rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
+      if (eff == "none") {
+        in.enable_thinking = false;
+        if (std::find(levels.begin(), levels.end(), eff) != levels.end()) in.chat_template_kwargs["reasoning_effort"] = json(eff).dump();
+        else in.chat_template_kwargs.erase("reasoning_effort");
+      } else if (!eff.empty()) {
+        if (std::find(rejected.begin(), rejected.end(), eff) != rejected.end()) {
+          std::string l; for (auto& x : levels) l += (l.empty() ? "" : ", ") + x;
+          throw std::runtime_error("reasoning_effort \"" + eff + "\" is not supported by the chat template, supported levels: " + l);
+        }
+        in.chat_template_kwargs["reasoning_effort"] = json(eff).dump();
+      }
+    }
     if (!msgs.is_array()) throw std::runtime_error("messages must be an array");
     for (auto& mm : msgs) {
       common_chat_msg cm; cm.role = mm.at("role").get<std::string>();
@@ -241,9 +270,7 @@ static int serve(Engine& e, int argc, char** argv) {
     json body; std::string text; std::vector<int32_t> prompt;
     try {
       body = json::parse(req.body);
-      bool thinking = true;
-      if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) thinking = body["chat_template_kwargs"]["enable_thinking"].get<bool>();
-      if (chat) prompt = vocab.chat(body.at("messages"), thinking, text); else { text = body.at("prompt").get<std::string>(); prompt = vocab.tokenize(text); }
+      if (chat) prompt = vocab.chat(body, text); else { text = body.at("prompt").get<std::string>(); prompt = vocab.tokenize(text); }
     } catch (const std::exception& ex) { return fail(400, std::string("bad request: ") + ex.what()); }
     uint32_t room = e.maxctx > prompt.size() + Engine::VT ? e.maxctx - prompt.size() - Engine::VT : 0;
     if (prompt.empty() || room == 0) return fail(400, "prompt is empty or does not fit the context (" + std::to_string(e.maxctx) + " tokens)");
