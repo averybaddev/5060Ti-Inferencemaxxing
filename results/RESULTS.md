@@ -1,5 +1,14 @@
 # Results (2026-12-13)
 
+Summary, RTX 5060 Ti vs llama.cpp CUDA (b12845, best settings), same GGUF files, logits checked against llama.cpp:
+- Q4_K / Q6_K models (Qwen3-4B, Qwen3Guard-4B, Llama-3.2-3B, Shieldstral-3B, Qwen3-0.6B): decode -2% to +20%,
+  prompt processing 98% to +21%; long context decode +5% (f16 KV) / +12% (int8 KV).
+- Speculative decoding (n-gram, draft model, adaptive length up to 31 tokens, exact sampled acceptance):
+  code editing 1390 tok/s vs 694, summarizing 238 vs 162, story 130 vs 120 (Qwen3-4B).
+- Q3_K / Q1_0 / Q2_0 (Qwen3-8B, Bonsai-8B, Ternary-Bonsai-8B): correct, but 5-7% behind in decode and 17-29% in
+  prompt processing (they use the simpler unpacking GEMM).
+- OpenAI-compatible server (`ours-server`). Not done: Qwen3.5 (hybrid DeltaNet), dedicated low-bit GEMMs.
+
 RTX 5060 Ti 8 GB, 198 W, stock clocks, CUDA 13.3. llama.cpp CUDA b12845 (`llama-bench -ngl 99 -fa 1`, 3 runs) vs
 ours (`build/ours pp <m> 512`, median of 3; `build/ours bench <m> 1 128`). Same GGUF files, greedy, f16 KV.
 
@@ -13,6 +22,14 @@ ours (`build/ours pp <m> 512`, median of 3; `build/ours bench <m> 1 128`). Same 
 
 Longer contexts, Qwen3-4B: pp2048 7047 (llama.cpp 7235), pp4000 6358; decode at depth 4000: 105.4 (llama.cpp 100.4),
 with int8 KV 113 (llama.cpp q8_0 KV 100.8).
+
+Other formats (`OURS_CTX=2048`):
+
+| Model | pp512 llama.cpp | pp512 ours | tg128 llama.cpp | tg128 ours | mean KL (decode / prefill) |
+|---|---|---|---|---|---|
+| Qwen3-8B Q3_K_S | 3531 | 2928 (83%) | 95.5 | 88.5 (93%) | 0.0008 / 0.0009 |
+| Bonsai-8B Q1_0 | 4891 | 3488 (71%) | 230.4 | 215 (93%) | 0.0001 / 0.0001 |
+| Ternary-Bonsai-8B Q2_0 | 4915 | 4047 (82%) | 151.4 | 143 (95%) | 0.0001 / 0.0001 |
 
 ## Quality
 `build/ours check` against llama.cpp logits (72 positions; refs from 6400LLMaxxing's dump_logits), decode and with
