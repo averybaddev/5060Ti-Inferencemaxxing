@@ -21,7 +21,7 @@ every path; results on all test models, not just one.
 2. (done: int8 KV, depth 4000 105 / 113 vs 100) Decode tuning: launch shapes per matrix, fusion (q/k/v, small ops), int8 KV, long-context attention.
 3. (done: pp512 7394 vs 7515, 98%; 99-121% on the other models) Prefill: int8 tensor-core GEMM + prefill attention.
    Target: llama.cpp pp512 7558 (Qwen3-4B).
-4. Speculative decoding: batched verify pass, n-gram / draft drafts, sampled acceptance.
-5. Other formats and architectures: Q3_K, Q1_0, Q2_0, Qwen3.5 hybrid; check on every test model.
-6. Server (OpenAI API) + final report.
+4. (done: code_edit 1390 vs 694 tok/s, summarize 238 vs 162) Speculative decoding: batched verify pass, n-gram / draft drafts, sampled acceptance.
+5. (Q3_K / Q1_0 / Q2_0 work, 5-29% behind llama.cpp; Qwen3.5 not yet) Other formats and architectures: Q3_K, Q1_0, Q2_0, Qwen3.5 hybrid; check on every test model.
+6. (server done) Server (OpenAI API) + final report.
 7. Extra (Miles): the finished engine with the memory overclocked to the max in LACT, next to stock numbers.

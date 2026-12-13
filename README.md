@@ -17,7 +17,21 @@ build/ours check <model.gguf> <ref_logits.bin>     # logits vs llama.cpp (refs f
 build/ours bench <model.gguf> <n_prompt> <n_gen>    # decode speed at depth n_prompt
 build/ours pp <model.gguf> <n_prompt>               # prefill speed
 build/ours pfcmp <model.gguf> <tokens.bin> <n>      # prefill vs decode logits on the last 64 of n positions (int32 tokens)
+build/ours gen <model.gguf> <prompt.tok> <n> [spec] # generation, spec 0 plain / 1 n-gram / 2 draft (OURS_DRAFT_MODEL) / 3 both
+build/ours vbench <model.gguf> <ctx> [T]           # verify-pass time per token count
 ```
+## Server (OpenAI API)
+```
+build/ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
+                  [--reasoning-format deepseek|none]          # context: OURS_CTX (default 4096)
+```
+`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (stream or not, `stream_options.
+include_usage`, `stop`, `max_tokens`, `temperature` / `top_p` / `top_k` / `seed`; usage + llama-server-style `timings`).
+Speculative decoding by default (n-gram, plus the draft model with `--draft`); one generation at a time; a request that
+shares a prefix with the previous one reuses its KV cache. Tokenizer and chat template come from libllama
+(`LLAMA_DIR`, default `~/llama.cpp-b12845`, vocabulary only), HTTP from its vendored cpp-httplib.
+Self-tests: `build/ours samptest`, `build/ours-server thinktest`.
+
 `OURS_PREFILL=k` makes `check` run the first k positions through the prefill. `OURS_KV8=1`: int8 KV cache.
 `OURS_CTX`: context size (default 4096).
 Debugging: `OURS_TRACE=1` (no graph, sync after each kernel), `OURS_NO_PDL=1`, `OURS_SKIP=quant,...` (timing only),

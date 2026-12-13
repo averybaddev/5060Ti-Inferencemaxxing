@@ -556,6 +556,7 @@ struct Generator {
   Engine& e; Engine* dm = nullptr; uint32_t spec, kmax, nmin, nmax = 4;
   std::vector<int32_t> h;  // tokens; KV of positions < kvn is valid
   uint32_t kvn = 0, dpos = 0;  // dpos: draft model's valid KV positions
+  bool lazy_draft = false;  // server: the draft model catches up on its first draft, after the first token is out
   double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VT + 1] = {0}, dcost = 0;
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
 
@@ -624,7 +625,7 @@ struct Generator {
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
     st.cached = c; h.assign(prompt.begin(), prompt.end());
     double tp = now(); e.prefill(h.data() + c, np - c, c);
-    if (dm) { dpos = std::min(dpos, c); dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; }
+    if (dm) { dpos = std::min(dpos, c); if (!lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; } }
     st.prefill_s = now() - tp;
     auto draw = [&](const float* lo) { sp->dist(lo, e.NV); return sp->draw(); };
     int32_t tok = sp ? draw(e.logits_now()) : (int32_t)e.state[0]; uint32_t pos = np;
@@ -673,6 +674,10 @@ struct Generator {
   }
 };
 
+#ifdef OURS_SERVER
+#include "server.inc"
+#endif
+
 // ours samptest: the speculative accept/reject rule reproduces the sampler's distribution (no GPU, no model).
 static int samptest() {
   const uint32_t NV = 50; std::vector<float> lo(NV); std::mt19937 g(7);
@@ -692,13 +697,23 @@ static int samptest() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "samptest") return samptest();
-  if (argc < 4) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen>");
+#ifdef OURS_SERVER
+  if (argc == 2 && std::string(argv[1]) == "thinktest") return thinktest();
+#endif
+  if (argc < 3 || (argc < 4 && std::string(argv[1]) != "serve")) die("usage: ours check|pp|bench|gen|vbench|pfcmp <model> ... | ours-server serve <model> [options]");
   std::string cmd = argv[1];
   CK(cudaSetDevice(0)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0)); nsm = pr.multiProcessorCount;
   if (!strstr(pr.name, "5060 Ti")) fprintf(stderr, "warning: tuned for the RTX 5060 Ti, running on %s\n", pr.name);
   Engine e; double t0 = now();
   e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096); e.pipelines(); e.record(cmd == "check" || cmd == "pfcmp");  // with the logits copy to the host
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
+  if (cmd == "serve") {
+#ifdef OURS_SERVER
+    return serve(e, argc, argv);
+#else
+    die("this binary has no server: use ours-server");
+#endif
+  }
 
   if (cmd == "check") {
     FILE* f = fopen(argv[3], "rb"); if (!f) die("no ref file");
