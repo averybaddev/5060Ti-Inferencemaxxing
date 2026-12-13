@@ -329,6 +329,14 @@ struct Engine {
     auto gp = [&](const Mat& m) {
       for (int add = 0; add < 2; add++) {
         std::string k = gk(m, add); if (P.count(k)) continue;
+        if (!getenv("OURS_GEMM1") && (m.type == GGML_Q1_0 || m.type == GGML_Q2_0)) {  // 1-2 bit types: k_gemm_lb, 128 / 32 tokens
+#define LB(T) if (m.type == T) { if (T == GGML_Q2_0) reg(k, add ? (const void*)k_gemm_lb<T, true, 64, 1> : (const void*)k_gemm_lb<T, false, 64, 1>, 256, 2 * lbstage<T, 64>()); \
+                                 else reg(k, add ? (const void*)k_gemm_lb<T, true, 128, 1> : (const void*)k_gemm_lb<T, false, 128, 1>, 256, 2 * lbstage<T, 128>()); \
+                                 reg(k + "_32", add ? (const void*)k_gemm_lb<T, true, 32, 2> : (const void*)k_gemm_lb<T, false, 32, 2>, 256, 2 * lbstage<T, 32>()); }
+          LB(GGML_Q1_0) LB(GGML_Q2_0)
+#undef LB
+          continue;
+        }
         if (!getenv("OURS_GEMM1") && (m.type == GGML_Q4_K || m.type == GGML_Q6_K)) {  // <= 32 tokens (verify passes, short prompts)
           if (m.type == GGML_Q4_K) reg(k + "_32", add ? (const void*)k_gemm_q4k<true, 32, 2> : (const void*)k_gemm_q4k<false, 32, 2>, 256, 2 * q4stage<32>());
           else reg(k + "_32", add ? (const void*)k_gemm_q6k<true, 32, 2> : (const void*)k_gemm_q6k<false, 32, 2>, 256, 2 * q6stage<32>());
@@ -354,8 +362,16 @@ struct Engine {
       gp(y.gate); gp(y.up); gp(y.down);
     }
     glu = !getenv("OURS_GEMM1") && !getenv("OURS_NO_GLU") && F % 128 == 0;
-    for (auto& y : L) glu = glu && y.gate.type == GGML_Q4_K && y.up.type == GGML_Q4_K && (y.down.type == GGML_Q4_K || y.down.type == GGML_Q6_K);
-    if (glu) {
+    const uint32_t gt = L[0].gate.type;  // fused gate / up: all layers' gate and up of one type with a GLU kernel, down with a v2 GEMM
+    for (auto& y : L) glu = glu && y.gate.type == gt && y.up.type == gt && (gt == GGML_Q4_K || gt == GGML_Q1_0 || gt == GGML_Q2_0)
+                            && (y.down.type == GGML_Q4_K || y.down.type == GGML_Q6_K || y.down.type == gt);
+    if (glu && gt != GGML_Q4_K) {
+      auto sm = [](size_t a, size_t b) { return std::max(a, b); };
+#define LBG(T) if (gt == T) { reg("glu_q4k", (const void*)k_gemm_lb<T, false, 128, 1, true>, 256, sm(2 * lbstage<T, 128>(), GBM * (128 + 8) * 4)); \
+                              reg("glu_q4k_32", (const void*)k_gemm_lb<T, false, 32, 2, true>, 256, sm(2 * lbstage<T, 32>(), GBM * (32 + 8) * 4)); }
+      LBG(GGML_Q1_0) LBG(GGML_Q2_0)
+#undef LBG
+    } else if (glu) {
       if (gbn == 128) reg("glu_q4k", (const void*)k_gemm_q4k<false, 128, 1, true>, 256, 2 * q4stage<128>());
       else reg("glu_q4k", (const void*)k_gemm_q4k<false, 64, 2, true>, 256, 2 * q4stage<64>());
       reg("glu_q4k_32", (const void*)k_gemm_q4k<false, 32, 2, true>, 256, 2 * q4stage<32>());
@@ -382,8 +398,9 @@ struct Engine {
     if (in) { p.a[3] = in; p.a[4] = in + (uint64_t)UB * m.K; p.a[5] = p.a[4] + (uint64_t)UB * m.K / 8; }
     p.u0 = m.rows; p.u1 = T; p.u2 = ldo; p.u3 = m.K;
     const bool v2 = !getenv("OURS_GEMM1"), small = v2 && T <= 32 && P.count(gk(m, add) + "_32");
-    uint32_t bn = small ? 32 : v2 && (m.type == GGML_Q4_K || m.type == GGML_Q6_K) ? gbn : GBN;
-    if (split > 1 && (getenv("OURS_GEMM1") || !add || (m.type != GGML_Q4_K && m.type != GGML_Q6_K) || (uint64_t)(split - 1) * T * ldo > (uint64_t)UB * F)) split = 1;
+    const bool lb = v2 && (m.type == GGML_Q1_0 || m.type == GGML_Q2_0);
+    uint32_t bn = small ? 32 : lb ? (m.type == GGML_Q2_0 ? 64 : 128) : v2 && (m.type == GGML_Q4_K || m.type == GGML_Q6_K) ? gbn : GBN;
+    if (split > 1 && (getenv("OURS_GEMM1") || !add || (m.type != GGML_Q4_K && m.type != GGML_Q6_K && !lb) || (uint64_t)(split - 1) * T * ldo > (uint64_t)UB * F)) split = 1;
     p.a[8] = PG; pend = split - 1;
     dispatch(gk(m, add) + (small ? "_32" : ""), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM, split);
   }
@@ -393,7 +410,7 @@ struct Engine {
   void glu_ffn(const Layer& y, uint32_t T) {  // PGLU = quantized silu(gate x) * (up x), x = PQ8 (ffn_norm applied)
     PC p{}; p.a[0] = y.gate.a0; p.a[1] = y.gate.a1; p.a[2] = y.up.a0; p.a[8] = y.up.a1; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = PS32; p.a[6] = PGLU;
     p.u0 = F; p.u1 = T; p.u2 = UB * F / 32; p.u3 = y.gate.K;
-    const uint32_t bn = T <= 32 ? 32 : gbn;
+    const uint32_t bn = T <= 32 ? 32 : y.gate.type == GGML_Q4_K ? gbn : 128;  // kernel names "glu_q4k*" hold the low-bit variants too
     dispatch(T <= 32 ? "glu_q4k_32" : "glu_q4k", (T + bn - 1) / bn, p, F / 64);
   }
   // ---- Speculative decoding (Step 4): T <= VT tokens at positions pos.. in one pass (a prefill micro-batch with

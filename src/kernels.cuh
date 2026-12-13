@@ -1117,6 +1117,45 @@ __device__ __forceinline__ float i2f_small(int c) { return __int_as_float(0x4B40
 __device__ __forceinline__ void cp16(void* smem, const void* g) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t)__cvta_generic_to_shared(smem)), "l"(g));
 }
+// Fused gate + up epilogue (GLU GEMMs): rows 0..63 of the block's accumulators are gate, 64..127 up (u0 = F); writes
+// silu(gate) * up quantized like k_quant_rows (per 32 of F): a6 x8 [T][F], then at a6 + 32 u2 bytes xd [T][F/32], then
+// x32 = d * sum (u2 = UB * F / 32 floats). The accumulators go through gsm ([128][BN + 8] floats; the K loop is done).
+template <int BN>
+__device__ __forceinline__ void glu_epilogue(float (&acc)[2][BN / 16][4], uint8_t* gsm, const PC& pc, uint32_t n0) {
+  constexpr int NT = BN / 16;
+  const uint32_t rows = pc.u0, T = pc.u1, tid = threadIdx.x;
+  const int lane = tid & 31, warp = tid >> 5, wm = warp & 3, wn = warp >> 2, g = lane >> 2, tg = lane & 3;
+  float* Sx = (float*)gsm;  // [128 rows][BN + 8 tokens]
+#pragma unroll
+  for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+      for (int h = 0; h < 2; h++)
+        *(float2*)&Sx[(wm * 32 + mt * 16 + g + 8 * h) * (BN + 8) + wn * (BN / 2) + nt * 8 + tg * 2] = make_float2(acc[mt][nt][2 * h], acc[mt][nt][2 * h + 1]);
+  __syncthreads();
+  int8_t* x8 = ptr<int8_t>(pc.a[6]); float* xd = (float*)(x8 + (size_t)pc.u2 * 32); float* x32 = xd + pc.u2;
+  for (uint32_t task = tid; task < 2 * BN; task += 256) {
+    const uint32_t c = task % BN, gi = task / BN, t = n0 + c;
+    if (t >= T) continue;
+    float v[32], amax = 0;
+#pragma unroll
+    for (int j = 0; j < 32; j++) {
+      const float gv = Sx[(gi * 32 + j) * (BN + 8) + c], uv = Sx[(64 + gi * 32 + j) * (BN + 8) + c];
+      v[j] = gv / (1.f + expf(-gv)) * uv; amax = fmaxf(amax, fabsf(v[j]));
+    }
+    const float d = amax / 127.f, id = d > 0 ? 1.f / d : 0.f;
+    uint32_t w[8]; int sum = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      int q0 = __float2int_rn(v[4 * j] * id), q1 = __float2int_rn(v[4 * j + 1] * id), q2 = __float2int_rn(v[4 * j + 2] * id), q3 = __float2int_rn(v[4 * j + 3] * id);
+      sum += q0 + q1 + q2 + q3; w[j] = (q0 & 0xFF) | (q1 & 0xFF) << 8 | (q2 & 0xFF) << 16 | (uint32_t)(q3 & 0xFF) << 24;
+    }
+    const size_t o = (size_t)t * rows + blockIdx.y * 64 + gi * 32;  // rows = F
+    *(uint4*)(x8 + o) = make_uint4(w[0], w[1], w[2], w[3]); *(uint4*)(x8 + o + 16) = make_uint4(w[4], w[5], w[6], w[7]);
+    xd[o / 32] = d; x32[o / 32] = d * (float)sum;
+  }
+}
 // GLU: fused gate + up for the FFN. Block rows 0..63 = gate rows by*64.., 64..127 = the same up rows (a2 up qs, a8 up
 // headers, u0 = F); the epilogue computes silu(gate) * up and quantizes it for the down GEMM like k_quant_rows (per 32
 // of F): a6 x8 [T][F], then at a6 + 32 u2 bytes xd [T][F/32], then x32 = d * sum (u2 = UB * F / 32 floats).
@@ -1219,38 +1258,133 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
   }
   if (GLU) {
     static_assert(2 * q4stage<BN>() >= GBM * (BN + 8) * 4, "GLU epilogue tile does not fit the pipeline buffers");
-    float* Sx = (float*)gsm;  // [128 rows][BN + 8 tokens]; the loop ended with __syncthreads
-#pragma unroll
-    for (int mt = 0; mt < 2; mt++)
-#pragma unroll
-      for (int nt = 0; nt < NT; nt++)
-#pragma unroll
-        for (int h = 0; h < 2; h++)
-          *(float2*)&Sx[(wm * 32 + mt * 16 + g + 8 * h) * (BN + 8) + wn * (BN / 2) + nt * 8 + tg * 2] = make_float2(acc[mt][nt][2 * h], acc[mt][nt][2 * h + 1]);
-    __syncthreads();
-    int8_t* x8 = ptr<int8_t>(pc.a[6]); float* xd = (float*)(x8 + (size_t)pc.u2 * 32); float* x32 = xd + pc.u2;
-    for (uint32_t task = tid; task < 2 * BN; task += 256) {
-      const uint32_t c = task % BN, gi = task / BN, t = n0 + c;
-      if (t >= T) continue;
-      float v[32], amax = 0;
-#pragma unroll
-      for (int j = 0; j < 32; j++) {
-        const float gv = Sx[(gi * 32 + j) * (BN + 8) + c], uv = Sx[(64 + gi * 32 + j) * (BN + 8) + c];
-        v[j] = gv / (1.f + expf(-gv)) * uv; amax = fmaxf(amax, fabsf(v[j]));
-      }
-      const float d = amax / 127.f, id = d > 0 ? 1.f / d : 0.f;
-      uint32_t w[8]; int sum = 0;
-#pragma unroll
-      for (int j = 0; j < 8; j++) {
-        int q0 = __float2int_rn(v[4 * j] * id), q1 = __float2int_rn(v[4 * j + 1] * id), q2 = __float2int_rn(v[4 * j + 2] * id), q3 = __float2int_rn(v[4 * j + 3] * id);
-        sum += q0 + q1 + q2 + q3; w[j] = (q0 & 0xFF) | (q1 & 0xFF) << 8 | (q2 & 0xFF) << 16 | (uint32_t)(q3 & 0xFF) << 24;
-      }
-      const size_t o = (size_t)t * rows + blockIdx.y * 64 + gi * 32;  // rows = F
-      *(uint4*)(x8 + o) = make_uint4(w[0], w[1], w[2], w[3]); *(uint4*)(x8 + o + 16) = make_uint4(w[4], w[5], w[6], w[7]);
-      xd[o / 32] = d; x32[o / 32] = d * (float)sum;
-    }
-    return;
+    glu_epilogue<BN>(acc, gsm, pc, n0); return;
   }
+  const bool add = ADD && blockIdx.z == 0;
+  float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
+#pragma unroll
+  for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        uint32_t r = m0 + wm * 32 + mt * 16 + g + (e >> 1) * 8, t = n0 + wn * (BN / 2) + nt * 8 + tg * 2 + (e & 1);
+        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = add ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
+      }
+}
+
+// ---- prefill GEMM for Q1_0 / Q2_0 (same structure as k_gemm_q6k): per K step of 128 the rows' raw bits (Q1_0: one block,
+// 16 B; Q2_0: two blocks, 32 B) arrive by cp.async; A fragments are made in registers (Q1_0: 2 bit - 1, Q2_0: q - 1, as int8)
+// from the repacked words (Q1_0: byte i, bit k of word c = position 32c + 4k + i; Q2_0: byte i, pair k of word c = 16c + 4k + i).
+// One k32 mma per 32 positions; t += c * x_scale per 32, then acc += d * t once per weight block (128 / 64 positions).
+// a0 bits, a1 f16 d per block, a3 x8, a4 xd (per 32), a6 out; same split-K contract as the other GEMMs.
+template <int TY> __host__ __device__ constexpr int lbws() { return TY == GGML_Q1_0 ? 16 : 32; }  // weight bytes per row per step
+template <int TY, int BN> __host__ __device__ constexpr int lbstage() { return GBM * lbws<TY>() + BN * Q4XS + BN * 4 * 4; }
+__device__ __forceinline__ uint32_t q1pm(uint32_t w, int k) { return ~(((w >> k) & 0x01010101u) * 0xFEu); }  // bits k of 4 bytes -> +-1
+__device__ __forceinline__ uint32_t q2m1(uint32_t w, int k) { return ((((w >> (2 * k)) & 0x03030303u) | 0x80808080u) - 0x01010101u) ^ 0x80808080u; }
+template <int TY, bool ADD, int BN, int MINB, bool GLU = false>  // GLU: fused gate (a0 / a1) + up (a2 / a8), as k_gemm_q4k
+__global__ void __launch_bounds__(256, MINB) k_gemm_lb(PC pc) {
+  constexpr int NT = BN / 16, WS = lbws<TY>(), STG = lbstage<TY, BN>(), BPS = TY == GGML_Q1_0 ? 1 : 2;  // weight blocks per step
+  pdl_trigger(); pdl_wait();
+  extern __shared__ __align__(16) uint8_t gsm[];
+  __shared__ float DA[2][GBM][2];
+  __shared__ float XDs[4][BN];  // x scale per 32, [kk][token]
+  const uint32_t rows = pc.u0, T = pc.u1, ldo = pc.u2, K = pc.u3, NBR = K / (128 / BPS), tid = threadIdx.x;  // NBR: blocks per row
+  const uint32_t m0 = blockIdx.y * GBM, n0 = blockIdx.x * BN;
+  const int lane = tid & 31, warp = tid >> 5, wm = warp & 3, wn = warp >> 2, g = lane >> 2, tg = lane & 3;
+  auto stage = [&](int b) { return gsm + b * STG; };
+  auto srow = [&](uint32_t r) { return GLU ? blockIdx.y * 64 + (r & 63) : m0 + r; };  // source row of tile row r
+  float dreg[2] = {0, 0};
+  auto issue = [&](uint32_t st, int b) {
+    uint8_t* W = stage(b); uint8_t* X = W + GBM * WS; float* XD = (float*)(X + BN * Q4XS);
+    for (uint32_t e = tid; e < GBM * BPS; e += 256) {  // 128 rows x BPS blocks of 16 B
+      const uint32_t r = e / BPS, w = e % BPS; const size_t blk = (size_t)min(srow(r), rows - 1) * NBR + st * BPS + w;
+      cp16(W + r * WS + 16 * w, ptr<const uint4>(GLU && r >= 64 ? pc.a[2] : pc.a[0]) + blk);
+    }
+    if (tid < GBM) {
+      const size_t blk = (size_t)min(srow(tid), rows - 1) * NBR + st * BPS;
+#pragma unroll
+      for (int w = 0; w < BPS; w++) dreg[w] = h2f(ptr<const uint16_t>(GLU && tid >= 64 ? pc.a[8] : pc.a[1])[blk + w]);
+    }
+#pragma unroll
+    for (int t = 0; t < BN / 32; t++) {
+      uint32_t e = tid + 256 * t, c = e / 8, i = e % 8, tk = min(n0 + c, T - 1);
+      cp16(X + c * Q4XS + 16 * i, ptr<const uint4>(pc.a[3]) + (size_t)tk * (K / 16) + st * 8 + i);
+    }
+    for (uint32_t c = tid; c < BN; c += 256) { uint32_t tk = min(n0 + c, T - 1); cp16(XD + c * 4, ptr<const float>(pc.a[4]) + (size_t)tk * (K / 32) + st * 4); }
+    asm volatile("cp.async.commit_group;");
+  };
+  float acc[2][NT][4];
+#pragma unroll
+  for (int i = 0; i < 2; i++) for (int j = 0; j < NT; j++) for (int k = 0; k < 4; k++) acc[i][j][k] = 0;
+  const uint32_t NS = K / GKS, s0 = blockIdx.z * NS / gridDim.z, s1 = (blockIdx.z + 1) * NS / gridDim.z;
+  issue(s0, 0);
+  for (uint32_t st = s0; st < s1; st++) {
+    const int b = (st - s0) & 1;
+    if (tid < GBM) { DA[b][tid][0] = dreg[0]; DA[b][tid][1] = dreg[1]; }  // d of this step's rows (loaded by issue)
+    if (st + 1 < s1) { issue(st + 1, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+    uint8_t* W = stage(b); uint8_t* X = W + GBM * WS; float* XD = (float*)(X + BN * Q4XS);
+    for (uint32_t i = tid; i < 4 * BN; i += 256) XDs[i / BN][i % BN] = XD[(i % BN) * 4 + i / BN];
+    __syncthreads();
+    uint32_t a[2][4][4];  // [mt][kk]: A fragments for the 4 chunks of 32 positions
+    float da[2][2][2];    // [mt][row g / g+8][block]
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+      const int ra = wm * 32 + mt * 16 + g, rb = ra + 8;
+      if constexpr (TY == GGML_Q1_0) {
+        const uint4 wa = *(const uint4*)(W + ra * WS), wb = *(const uint4*)(W + rb * WS);
+#pragma unroll
+        for (int kk = 0; kk < 4; kk++) {
+          a[mt][kk][0] = q1pm(wd(wa, kk), tg); a[mt][kk][1] = q1pm(wd(wb, kk), tg);
+          a[mt][kk][2] = q1pm(wd(wa, kk), tg + 4); a[mt][kk][3] = q1pm(wd(wb, kk), tg + 4);
+        }
+      } else {
+#pragma unroll
+        for (int bb = 0; bb < 2; bb++) {
+          const uint4 wa = *(const uint4*)(W + ra * WS + 16 * bb), wb = *(const uint4*)(W + rb * WS + 16 * bb);
+#pragma unroll
+          for (int h = 0; h < 2; h++) {  // chunk kk = 2 bb + h: words 2h (positions 0-15 of the chunk), 2h + 1 (16-31)
+            a[mt][2 * bb + h][0] = q2m1(wd(wa, 2 * h), tg); a[mt][2 * bb + h][1] = q2m1(wd(wb, 2 * h), tg);
+            a[mt][2 * bb + h][2] = q2m1(wd(wa, 2 * h + 1), tg); a[mt][2 * bb + h][3] = q2m1(wd(wb, 2 * h + 1), tg);
+          }
+        }
+      }
+#pragma unroll
+      for (int w = 0; w < 2; w++) { da[mt][0][w] = DA[b][ra][w]; da[mt][1][w] = DA[b][rb][w]; }
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+      const int mi = lane >> 3, rr = lane & 7, tb = wn * (BN / 2) + nt * 8;
+      uint32_t bf[4][2];
+#pragma unroll
+      for (int kp = 0; kp < 2; kp++) {  // chunks 2kp, 2kp+1: matrices (kk, lo 16), (kk, hi 16), (kk+1, lo), (kk+1, hi)
+        uint32_t r4[4]; ldsm4(r4, X + (tb + rr) * Q4XS + 32 * (2 * kp + (mi >> 1)) + 16 * (mi & 1));
+        bf[2 * kp][0] = r4[0]; bf[2 * kp][1] = r4[1]; bf[2 * kp + 1][0] = r4[2]; bf[2 * kp + 1][1] = r4[3];
+      }
+      float2 xs[4];
+#pragma unroll
+      for (int kk = 0; kk < 4; kk++) xs[kk] = *(const float2*)&XDs[kk][tb + tg * 2];
+#pragma unroll
+      for (int mt = 0; mt < 2; mt++) {
+#pragma unroll
+        for (int bl = 0; bl < BPS; bl++) {
+          float t[4] = {0, 0, 0, 0};
+#pragma unroll
+          for (int kq = 0; kq < 4 / BPS; kq++) {
+            const int kk = bl * (4 / BPS) + kq;
+            int c[4] = {0, 0, 0, 0}; mma32(c, a[mt][kk], bf[kk]);
+            t[0] = fmaf(__int2float_rn(c[0]), xs[kk].x, t[0]); t[1] = fmaf(__int2float_rn(c[1]), xs[kk].y, t[1]);
+            t[2] = fmaf(__int2float_rn(c[2]), xs[kk].x, t[2]); t[3] = fmaf(__int2float_rn(c[3]), xs[kk].y, t[3]);
+          }
+          acc[mt][nt][0] = fmaf(da[mt][0][bl], t[0], acc[mt][nt][0]); acc[mt][nt][1] = fmaf(da[mt][0][bl], t[1], acc[mt][nt][1]);
+          acc[mt][nt][2] = fmaf(da[mt][1][bl], t[2], acc[mt][nt][2]); acc[mt][nt][3] = fmaf(da[mt][1][bl], t[3], acc[mt][nt][3]);
+        }
+      }
+    }
+    __syncthreads();  // buffer b is refilled by the next step's issue
+  }
+  if constexpr (GLU) { glu_epilogue<BN>(acc, gsm, pc, n0); return; }  // needs [128][BN + 8] floats of dynamic smem
   const bool add = ADD && blockIdx.z == 0;
   float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
 #pragma unroll
