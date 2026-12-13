@@ -237,6 +237,98 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   }
 }
 
+// ---- batched matvec (verify passes): up to MVB_NC token columns per weight read ----
+// Same weights / modes / prefetch as k_mv, one row per warp; x read from global (L1/L2) per column: a4 x8 [nc][K],
+// a5 xd [nc][K/32], a8 xs16 [nc][K/16] (k_quant_rows output); out a6 [nc][u3]; u2 = nc (1..MVB_NC).
+constexpr int MVB_NC = 8;
+template <int TY, int MODE, int K, int MV_WARPS>
+__global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
+  constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE == 2 ? 2 : 1, LD = mv_loads(TY);
+  constexpr int NT = NM * TU, IT = (NT + 31) / 32;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const uint32_t rows = pc.u0, row = blockIdx.x * MV_WARPS + warp, nc = pc.u2, ldo = pc.u3;
+  pdl_trigger();
+  const bool active = row < rows;
+  uint4 w[IT][LD]; uint16_t dd[IT];
+#pragma unroll
+  for (int i = 0; i < IT; i++) {
+    int t = lane + 32 * i; if (t >= NT || !active) continue;
+    int m = t / TU, u = t % TU;
+    size_t blk = (size_t)row * NB + u / U;
+    if (TY == GGML_Q4_K) {
+      const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint4* H = ptr<const uint4>(m ? pc.a[3] : pc.a[1]);
+      w[i][0] = __ldcs(Q + blk * 8 + u % U); w[i][1] = __ldg(H + blk);
+    } else {
+      uint64_t off = m ? pc.u1 : 0; const uint4* Q = ptr<const uint4>(pc.a[0] + off) + (blk * 4 + u % U) * 3;
+      w[i][0] = __ldcs(Q); w[i][1] = __ldcs(Q + 1); w[i][2] = __ldcs(Q + 2);
+      w[i][3] = __ldg(ptr<const uint4>(pc.a[1] + off) + blk); dd[i] = __ldg(ptr<const uint16_t>(pc.a[2] + off) + blk);
+    }
+  }
+  pdl_wait();
+  if (!active) return;
+  const int8_t* X8 = ptr<const int8_t>(pc.a[4]); const float* XD = ptr<const float>(pc.a[5]); const float* XS = ptr<const float>(pc.a[8]);
+  float acc[MVB_NC][NM];
+#pragma unroll
+  for (int c = 0; c < MVB_NC; c++) for (int a = 0; a < NM; a++) acc[c][a] = 0;
+#pragma unroll
+  for (int i = 0; i < IT; i++) {
+    int t = lane + 32 * i; if (t >= NT) continue;
+    int m = t / TU, u = t % TU, b = u / U, ui = u % U;
+    if (TY == GGML_Q4_K) {
+      int j = ui >> 1, base = b * 256 + 64 * j + 16 * (ui & 1);
+      const uint4 h = w[i][1], q = w[i][0];
+      int s0, m0, s1, m1; scale_min_r(h, 2 * j, s0, m0); scale_min_r(h, 2 * j + 1, s1, m1);
+      const float d = h2f(h.x & 0xFFFF), dm = h2f(h.x >> 16);
+#pragma unroll
+      for (int c = 0; c < MVB_NC; c++) {
+        if (c >= nc) break;
+        const int4 xl = *(const int4*)(X8 + (size_t)c * K + base), xh = *(const int4*)(X8 + (size_t)c * K + base + 32);
+        int dl = 0, dh = 0;
+#pragma unroll
+        for (int k = 0; k < 4; k++) { dl = __dp4a((int)(wd(q, k) & 0x0F0F0F0F), i4(xl, k), dl); dh = __dp4a((int)((wd(q, k) >> 4) & 0x0F0F0F0F), i4(xh, k), dh); }
+        const float* xd = XD + (size_t)c * (K / 32); const float* xs = XS + (size_t)c * (K / 16);
+        const float v = d * (s0 * xd[base / 32] * dl + s1 * xd[base / 32 + 1] * dh) - dm * (m0 * xs[base / 16] + m1 * xs[base / 16 + 2]);
+        if (m) acc[c][NM - 1] += v; else acc[c][0] += v;
+      }
+    } else {
+      int n = ui >> 1, lh = ui & 1, base = b * 256 + 128 * n + 16 * lh;
+      const uint4 A = w[i][0], B = w[i][1], C = w[i][2], S = w[i][3];
+      uint32_t wq[4][4]; int sc[4];  // weights of the 4 groups as int8 lanes (q - 32 folded into the x-sum term below)
+#pragma unroll
+      for (int g = 0; g < 4; g++) {
+        const uint4 src = (g & 1) ? B : A;
+#pragma unroll
+        for (int k = 0; k < 4; k++) wq[g][k] = ((g < 2 ? wd(src, k) : wd(src, k) >> 4) & 0x0F0F0F0F) | (((wd(C, k) >> (2 * g)) & 0x03030303) << 4);
+        sc[g] = (int8_t)bt(S, 8 * n + lh + 2 * g);
+      }
+      const float dv = h2f(dd[i]);
+#pragma unroll
+      for (int c = 0; c < MVB_NC; c++) {
+        if (c >= nc) break;
+        const float* xd = XD + (size_t)c * (K / 32); const float* xs = XS + (size_t)c * (K / 16);
+        float tot = 0;
+#pragma unroll
+        for (int g = 0; g < 4; g++) {
+          const int p = base + 32 * g; const int4 xv = *(const int4*)(X8 + (size_t)c * K + p);
+          int iq = 0;
+#pragma unroll
+          for (int k = 0; k < 4; k++) iq = __dp4a((int)wq[g][k], i4(xv, k), iq);
+          tot += sc[g] * (xd[p / 32] * iq - 32.f * xs[p / 16]);
+        }
+        if (m) acc[c][NM - 1] += dv * tot; else acc[c][0] += dv * tot;
+      }
+    }
+  }
+  float* O = ptr<float>(pc.a[6]);
+#pragma unroll
+  for (int c = 0; c < MVB_NC; c++) {
+    if (c >= nc) break;
+    float v = warp_sum(acc[c][0]);
+    if (MODE == 2) { float u2 = warp_sum(acc[c][NM - 1]); v = v / (1.f + expf(-v)) * u2; }
+    if (lane == 0) { float* o = O + (size_t)c * ldo + row; *o = MODE == 1 ? *o + v : v; }
+  }
+}
+
 // ---- QK norm + RoPE + KV store (f16 KV) ----
 // Block h: [0, NH) query heads, [NH, NH+NKV) key heads (optional RMSNorm, then RoPE), [NH+NKV, NH+2NKV) value heads (copied).
 // a0 q, a1 k, a2 v, a3 q_norm w, a4 k_norm w, a5 K cache, a6 V cache (this layer: [kvh][ctx][HD] halves), a8 rope freq per pair.

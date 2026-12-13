@@ -15,11 +15,12 @@ every path; results on all test models, not just one.
 
 ## Steps
 0. Baseline + prototype (done): llama.cpp CUDA numbers, measured 390 GB/s read peak, Q4_K matvec with PDL.
-1. Decode, Qwen3-4B Q4_K_M (Q4_K + Q6_K, f16 KV): embed, fused norm+int8 matvec (modes: norm-in, add-out, gate/up SiLU),
+1. (done: 125.4 vs 122.5) Decode, Qwen3-4B Q4_K_M (Q4_K + Q6_K, f16 KV): embed, fused norm+int8 matvec (modes: norm-in, add-out, gate/up SiLU),
    QK-norm + RoPE + KV store, flash-decoding attention, GPU argmax, all in one graph. Gate: `check` vs llama.cpp logits;
    then tg128 vs 122.5 tok/s.
-2. Decode tuning: launch shapes per matrix, fusion (q/k/v, small ops), int8 KV, long-context attention.
-3. Prefill: int8 tensor-core GEMM + prefill attention. Target: llama.cpp pp512 7558 (Qwen3-4B).
+2. (done: int8 KV, depth 4000 105 / 113 vs 100) Decode tuning: launch shapes per matrix, fusion (q/k/v, small ops), int8 KV, long-context attention.
+3. (done: pp512 7394 vs 7515, 98%; 99-121% on the other models) Prefill: int8 tensor-core GEMM + prefill attention.
+   Target: llama.cpp pp512 7558 (Qwen3-4B).
 4. Speculative decoding: batched verify pass, n-gram / draft drafts, sampled acceptance.
 5. Other formats and architectures: Q3_K, Q1_0, Q2_0, Qwen3.5 hybrid; check on every test model.
 6. Server (OpenAI API) + final report.
