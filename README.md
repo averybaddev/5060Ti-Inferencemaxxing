@@ -7,7 +7,8 @@ Baseline: llama.cpp CUDA (build b12845, `b80ec40d0`), its best settings. Plan: [
 
 Status (Qwen3-4B Q4_K_M): decode and batched prefill work; logits match llama.cpp (top-1 100%, mean KL ~0.0006 over
 72 positions). Decode tg128 125.4 tok/s (llama.cpp 122.5), at depth 4000 105.4 (llama.cpp 100.4). Prefill pp512 7394,
-pp2048 7047 (llama.cpp 7515 / 7235: still behind). Numbers: [`results/BASELINE.md`](results/BASELINE.md).
+pp2048 7047 (llama.cpp 7515 / 7235: still behind). Also checked on Qwen3Guard-4B, Llama-3.2-3B,
+Shieldstral-3B (mistral3) and Qwen3-0.6B: [`results/RESULTS.md`](results/RESULTS.md); baseline: [`results/BASELINE.md`](results/BASELINE.md).
 
 ## Build and run
 ```

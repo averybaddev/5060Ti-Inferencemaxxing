@@ -76,7 +76,7 @@ template <int TY, int MODE> static Kern mv_kern(uint32_t K, uint32_t W) {
   switch (K * 32 + W) {
 #define KCASE(KK) case KK * 32 + 4: k.f = (const void*)k_mv<TY, MODE, KK, 4>; break; case KK * 32 + 8: k.f = (const void*)k_mv<TY, MODE, KK, 8>; break; \
                   case KK * 32 + 16: k.f = (const void*)k_mv<TY, MODE, KK, 16>; break;
-    KCASE(2560) KCASE(4096) KCASE(9728)
+    KCASE(1024) KCASE(2048) KCASE(2560) KCASE(3072) KCASE(4096) KCASE(8192) KCASE(9216) KCASE(9728) KCASE(12288)
 #undef KCASE
     default: die(("no matvec kernel for K = " + std::to_string(K) + ", " + std::to_string(W) + " warps (add it to KCASE)").c_str());
   }
@@ -235,14 +235,14 @@ struct Engine {
     uint32_t G = NH / NKV, mc = std::max(maxctx / SPLITS, MINCH);
     const void* as = nullptr;
 #define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true> : (const void*)k_attn_split<GG, false>;
-    AS(1) AS(2) AS(4) AS(8)
+    AS(1) AS(2) AS(3) AS(4) AS(8)
 #undef AS
-    if (!as) die("query heads per KV head must be 1, 2, 4 or 8");
+    if (!as) die("query heads per KV head must be 1, 2, 3, 4 or 8");
     reg("attn_split", as, 256, (size_t)G * mc * 4); attn_mc = mc;
     reg("attn_merge", (const void*)k_attn_merge<128>, 128);
     const void* ap = nullptr;
 #define AP(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true> : (const void*)k_attn_prefill<GG, false>;
-    AP(1) AP(2) AP(4) AP(8)
+    AP(1) AP(2) AP(3) AP(4) AP(8)
 #undef AP
     reg("attn_prefill", ap, 32 * G * AWT, attn_smem());
     reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 32 * QW); reg("quant_rows", (const void*)k_quant_rows, 256);

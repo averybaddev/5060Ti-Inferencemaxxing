@@ -1,0 +1,44 @@
+# Results (2026-12-13)
+
+RTX 5060 Ti 8 GB, 198 W, stock clocks, CUDA 13.3. llama.cpp CUDA b12845 (`llama-bench -ngl 99 -fa 1`, 3 runs) vs
+ours (`build/ours pp <m> 512`, median of 3; `build/ours bench <m> 1 128`). Same GGUF files, greedy, f16 KV.
+
+| Model | pp512 llama.cpp | pp512 ours | tg128 llama.cpp | tg128 ours |
+|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 Q4_K_M | 7515 | 7394 (98%) | 122.5 | **125.4** (+2%) |
+| Qwen3Guard-Gen-4B Q4_K_M | 7530 | 7434 (99%) | 122.5 | **125.4** (+2%) |
+| Llama-3.2-3B-Instruct Q4_K_M | 9502 | 9385 (99%) | 160.5 | 156.9 (-2%) |
+| Shieldstral-1.0-3B Q4_K_M (mistral3, YaRN) | 9032 | **9095** (+1%) | 146.3 | **149.0** (+2%) |
+| Qwen3-0.6B Q6_K | 27927 | **33739** (+21%) | 438.0 | **527.2** (+20%) |
+
+Longer contexts, Qwen3-4B: pp2048 7047 (llama.cpp 7235), pp4000 6358; decode at depth 4000: 105.4 (llama.cpp 100.4),
+with int8 KV 113 (llama.cpp q8_0 KV 100.8).
+
+## Quality
+`build/ours check` against llama.cpp logits (72 positions; refs from 6400LLMaxxing's dump_logits), decode and with
+the first 72 positions through the batched prefill (`OURS_PREFILL=72`):
+
+| Model | top-1 | mean KL (decode / prefill) |
+|---|---|---|
+| Qwen3-4B Q4_K_M | 100% | 0.00058 / 0.00051 |
+| Qwen3Guard-Gen-4B | 98.6% / 97.2% | 0.00087 / 0.00079 |
+| Llama-3.2-3B | 100% / 98.6% | 0.00018 / 0.00022 |
+| Shieldstral-1.0-3B | 98.6% | 0.0029 / 0.0018 (one near-tie; the RX 6400 engine shows the same position) |
+| Qwen3-0.6B Q6_K | 95.5% / 97.0% | 0.0018 / 0.0018 (same as the RX 6400 engine: 0.0020) |
+
+`build/ours pfcmp` (prefill vs decode logits on wikitext, last 64 of n positions): KL <= 0.0006 at n = 500 ... 4000.
+
+## Prefill (Qwen3-4B, pp512, per run, nsys)
+| Part | ours | llama.cpp |
+|---|---|---|
+| fused gate+up Q4_K GEMM (silu*up + int8 quant in the epilogue) | 25.9 ms (71 TOPS) | ~25 ms |
+| o / down Q4_K GEMMs (split-K 3) | 15.7 ms | |
+| Q6_K GEMMs (down, v) | 10.2 ms (47-50 TOPS) | |
+| q, k Q4_K GEMMs | 8.7 ms | |
+| row quantizer | 2.8 ms | |
+| attention (flash, f16 mma) | 2.4 ms | 4.4 ms |
+| total | ~69 ms | ~68 ms |
+
+What mattered: exact int->float conversion (I2F has its own pipe; the FMA pipe is the GEMM's limit), fusing gate+up
+with the SiLU and the quantization, deterministic split-K for the 80-tile o/down GEMMs, raw Q6_K units with integer
+per-16 scales. Tried and dropped: the Q4_K min term as a bf16 mma (f32 accumulation is quarter rate on GeForce: -5%).
