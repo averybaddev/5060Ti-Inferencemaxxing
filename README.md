@@ -11,18 +11,47 @@ Q4_K / Q6_K / Q3_K / Q1_0 / Q2_0), prompt processing at 97-100% or ahead, specul
 KV pool, batched decode; Bonsai-27B 4 users: 156 tok/s vs llama-server 127). Logits checked against llama.cpp on every path.
 Numbers: [`results/RESULTS.md`](results/RESULTS.md); baseline: [`results/BASELINE.md`](results/BASELINE.md); plan: [`PLAN.md`](PLAN.md).
 
-## Build and run
+## Requirements
+- An NVIDIA RTX 5060 Ti (Blackwell, `sm_120`). Other GPUs are not supported: the kernels and launch shapes are tuned
+  for this card (`CMAKE_CUDA_ARCHITECTURES 120`).
+- Linux, CUDA toolkit 13 (tested: 13.3, driver 580), CMake 3.24+, a C++17 compiler.
+- For the server only: a llama.cpp checkout built with CUDA, used for its tokenizer, chat templates and HTTP library
+  (tested: build b12845, `b80ec40d0`). The engine itself does not use llama.cpp.
+- Models: GGUF files of the architectures `qwen3`, `llama`, `mistral3`, `qwen35` (Qwen3.5 hybrid, e.g. Bonsai-27B) with
+  Q4_K / Q6_K / Q3_K / Q1_0 / Q2_0 weights (e.g. Qwen3-4B-Instruct-2507 Q4_K_M, Llama-3.2-3B-Instruct Q4_K_M,
+  Bonsai-8B / Bonsai-27B Q1_0, Ternary-Bonsai-8B Q2_0). Anything else stops with "unsupported ...".
+
+## Quick start
 ```
+# 1. llama.cpp (only needed for the server)
+git clone --depth 1 --branch b12845 https://github.com/ggml-org/llama.cpp ~/llama.cpp-b12845 && cd ~/llama.cpp-b12845
+cmake -S . -B build-cuda13 -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-cuda13 -j6 --target llama-server
+# 2. this engine
+cd ~/5060Ti-Inferencemaxxing
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc && cmake --build build -j6
-build/ours check <model.gguf> <ref_logits.bin>     # logits vs llama.cpp (refs from 6400LLMaxxing's dump_logits)
+# (another llama.cpp location: add -DLLAMA_DIR=/path; the libraries must be in its build-cuda13/bin)
+# 3. serve a model (OpenAI-compatible API on port 8090)
+OURS_CTX=8192 build/ours-server serve ~/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --port 8090
+curl -s localhost:8090/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":100}'
+```
+Without a built llama.cpp, CMake says so and builds only `build/ours` (benchmarks and checks, no server).
+
+## Command-line tools
+`gen`, `bench` and the checks take prompts as token ids: a text file of numbers separated by spaces (`.tok`, examples in
+`tools/prompts/`). Make one with the server running: 
+`curl -s localhost:8090/tokenize -d '{"content":"your text"}' | python3 -c 'import json,sys; print(*json.load(sys.stdin)["tokens"])' > p.tok`
+```
+build/ours gen <model.gguf> <prompt.tok> <n> [spec] # generation, spec 0 plain / 1 n-gram / 2 draft (OURS_DRAFT_MODEL) / 3 both
 build/ours bench <model.gguf> <n_prompt> <n_gen>    # decode speed at depth n_prompt
 build/ours pp <model.gguf> <n_prompt>               # prefill speed
+build/ours check <model.gguf> <ref_logits.bin>     # logits vs llama.cpp (refs from 6400LLMaxxing's dump_logits)
 build/ours pfcmp <model.gguf> <tokens.bin> <n>      # prefill vs decode logits on the last 64 of n positions (int32 tokens)
-build/ours gen <model.gguf> <prompt.tok> <n> [spec] # generation, spec 0 plain / 1 n-gram / 2 draft (OURS_DRAFT_MODEL) / 3 both
 build/ours vbench <model.gguf> <ctx> [T]           # verify-pass time per token count
 build/ours multitest <model.gguf> [ref.bin]         # several sequences at once vs each alone (OURS_MT_N slots, default 3)
 build/ours multibench <model.gguf> <depth> <slots>  # one multi pass (T = 2..slots rows) vs one decode step
 build/ours mvsynth <model.gguf> <type> <mode>       # matvec GB/s per K (synthetic); mvbench <model> <layer>: per matrix
+build/ours samptest                                  # self-test of the speculative sampling rule
 tools/check_all.sh [dump_dir]                        # every test model, every path; dumps for byte-exact before/after
 ```
 ## Server (OpenAI API)
@@ -43,14 +72,18 @@ Each slot keeps its history as a prompt cache (Qwen3.5: plus a recurrent-state c
 end, so a chat's next turn reuses it); idle slots' pages are taken least recently used first. A full pool ends a request
 with llama-server's "Context size has been exceeded." error; a client that leaves stops its prompt processing. Tokenizer and chat template come from libllama
 (`LLAMA_DIR`, default `~/llama.cpp-b12845`, vocabulary only), HTTP from its vendored cpp-httplib.
-Self-test: `build/ours samptest`.
+## Settings (environment variables)
+- `OURS_CTX`: context per user in tokens (default 4096; with `--parallel N` the pool holds `OURS_CTX * N`).
+- `OURS_KV8=1`: int8 KV cache (half the memory).
+- `OURS_DRAFT_MODEL`: draft model for `gen` spec 2 / 3. `OURS_TEMP`, `OURS_TOP_P`, `OURS_TOP_K`, `OURS_MIN_P`,
+  `OURS_SEED`: sampling for `gen` (default greedy).
 
-`OURS_PREFILL=k` makes `check` run the first k positions through the prefill (`OURS_VERIFY=T`: verify passes;
-`OURS_DUMP=file`: our logits rows; `OURS_PAGE_SHUFFLE=1`: scattered KV pages). `OURS_KV8=1`: int8 KV cache.
-`OURS_CTX`: context size (default 4096).
-Debugging: `OURS_TRACE=1` (no graph, sync after each kernel), `OURS_NO_PDL=1`, `OURS_SKIP=quant,...` (timing only),
+Testing and debugging only: `OURS_PREFILL=k` makes `check` run the first k positions through the prefill (`OURS_VERIFY=T`: verify passes;
+`OURS_DUMP=file`: our logits rows; `OURS_PAGE_SHUFFLE=1`: scattered KV pages), `OURS_TRACE=1` (no graph, sync after each kernel), `OURS_NO_PDL=1`, `OURS_SKIP=quant,...` (timing only),
 `OURS_KSPLIT` (split-K parts for o/down, default 3), `OURS_GBN` (prefill GEMM token tile, 128), `OURS_GEMM1` (old GEMM),
-`OURS_NO_GLU` (separate gate/up GEMMs + row quantizer instead of the fused gate/up kernel).
+`OURS_NO_GLU` (separate gate/up GEMMs + row quantizer instead of the fused gate/up kernel), `OURS_NOCK=1` (no Qwen3.5
+prompt-cache checkpoints), `OURS_VMVH` (largest Qwen3.5 piece run as matvecs, 16), `OURS_MVB1=1` (older Q1_0 batched
+matvec), `OURS_PF_DECATT=1` (old Qwen3.5 prompt attention), `OURS_DEBUG_PROMPT=1` (server prints prompt token ids).
 
 ## Prototypes
 `proto/q4k_mv.cu` (Q4_K matvec with PDL), `proto/bandwidth.cu` (memory read peak).

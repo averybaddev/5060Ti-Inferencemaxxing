@@ -15,4 +15,6 @@ if(EXISTS ${LLAMA_DIR}/build-cuda13/bin/libllama-common.so AND EXISTS ${LLAMA_DI
   target_include_directories(ours-server PRIVATE ${LLAMA_DIR}/include ${LLAMA_DIR}/common ${LLAMA_DIR}/ggml/include ${LLAMA_DIR}/vendor/cpp-httplib ${LLAMA_DIR}/vendor)
   target_link_libraries(ours-server mvk ${LLAMA_DIR}/build-cuda13/bin/libllama-common.so ${LLAMA_DIR}/build-cuda13/bin/libllama.so pthread)
   set_target_properties(ours-server PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build-cuda13/bin)
+else()
+  message(WARNING "ours-server skipped: no built llama.cpp at LLAMA_DIR=${LLAMA_DIR} (needs build-cuda13/bin/libllama-common.so; see README, Quick start). Only build/ours is built.")
 endif()
