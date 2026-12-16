@@ -36,3 +36,7 @@ every path; results on all test models, not just one.
   at once (batched decoding, 4 slots + 1 reserved on gpu2); 8. image content (image_url) for vision models; 9. Gemma 4
   E2B/E4B (gemma4: 512/256 head dims, SWA 512, shared KV layers, per-layer embeddings, softcap), Q4_0, phi3 (Phi-4 mini).
   Mostly for the RX 6400 engine (gpu2 lane). Miles will switch on ultracode for these.
+
+## Backlog (Miles, 2026-12-16)
+- RX 6400 engine, Gemma 4 speed: prompt E2B 3077 vs llama.cpp 3354 (E4B even), a flash prefill kernel for head dims
+  256/512; decode: tune the mvb path (tune_matvec.py does not cover it). Not started.
