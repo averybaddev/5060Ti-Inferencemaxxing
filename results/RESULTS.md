@@ -1,4 +1,4 @@
-# Results (2026-12-13)
+# Results (2026-12-13, several users at once 2026-12-16)
 
 Summary: faster than llama.cpp CUDA in decode on 8 of 9 models (+1% to +31%; Qwen3-8B Q3_K -6%), prompt processing
 97-100% on the Q4_K models and ahead on Q6_K / Q1_0 / Q2_0; speculative decoding 2-4x llama.cpp's best mode on code
@@ -19,6 +19,31 @@ Every model's logits are checked against llama.cpp (decode, prefill and verify p
 | Qwen3-8B Q3_K_S | 3531 | 3489 (99%) | 95.5 | 90.0 (94%) |
 | Bonsai-8B Q1_0 | 4891 | **5803** (+19%) | 230.4 | **236.0** (+2%) |
 | Ternary-Bonsai-8B Q2_0 | 4915 | **4993** (+2%) | 151.4 | **152.7** (+1%) |
+
+## Several users at once (`--parallel`, 2026-12-16): Bonsai-27B Q1_0 (qwen35 hybrid, 27B), the site's gpu1 model
+
+Server vs llama-server with the site's gpu1 arguments (`-c 65536 -np 4 -kvu -fa on -ctk/-ctv q8_0 -cram 2048`,
+ngram-simple drafts); ours `--parallel 4`, `OURS_CTX=16384`, `OURS_KV8=1`. Chat requests, 256 tokens each, all at once.
+
+| | llama-server | ours |
+|---|---|---|
+| decode tg128 / at depth 4096 (bench) | 65.5 / 62.0 | **76.2 / 73.3** |
+| pp512 / pp2048 / pp8192 / pp16384 | 1493 / 1511 / 1458 / 1357 | 1549 / 1514 / 1379 / 1189 |
+| 1 user, chat: question / code edit / summarize | 64.4 / 284 / 87 | **75.3 / 573 / 110** (n-gram drafts) |
+| 4 users greedy: total (per user) | 127.3 (42.8) | **156.1** (45-48) |
+| 4 users sampled (temp 1, top-k 20): total | 127.2 | **145.5** |
+| first token, 4 users | 0.68 s | 0.07-0.39 s (prompts in arrival order) |
+| chat follow-up turn (2.7k-token history) | 0.32 s | **0.10-0.19 s** (state checkpoint) |
+| a 59k-token prompt (one sequence, pool of 65536) | 60 s | 86 s |
+
+Multi pass alone (`ours multibench`, depth 1000): 1 row 13.3 ms, 2 rows 19.8, 3 rows 20.7, 4 rows 21.9 ms (183 tok/s).
+Logits: KL vs llama.cpp 0.0001 on every path; multitest (4 slots, scattered pages, real text): multi vs each sequence
+alone KL 0.000013, top-1 100%; the same steps interleaved across slots are bit-identical; swapped slots fail.
+Single-sequence results are byte-identical to before the change (all 72 check_all lines, also with scattered pages).
+
+Kernels added for it: a tensor-core Q1_0 batched matvec (int8 mma, up to 8 tokens per weight read; 8 tokens 21 ms vs
+one decode step 13 ms, was 40), Q1_0 decode matvec 2x faster at K 5120 / 6144 / 17408 (x shared across rows), and the
+head-dim-256 gated prompt attention (32-key tiles).
 
 Longer contexts, Qwen3-4B: pp2048 7047 (llama.cpp 7235), pp4000 6358; decode at depth 4000: 105.4 (llama.cpp 100.4),
 with int8 KV 113 (llama.cpp q8_0 KV 100.8).

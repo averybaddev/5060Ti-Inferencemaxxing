@@ -828,7 +828,14 @@ struct Sched {
   std::vector<uint64_t> ticket; uint64_t tickets = 0;  // arrival order of the slots' generations: their jobs run oldest first
   std::function<void(uint32_t)> drop;  // forget slot s's cached history (its pages are being taken)
   std::function<uint32_t(uint32_t, const std::vector<int32_t>&)> cached;  // tokens of a prompt that slot s has cached
-  explicit Sched(Engine& en) : e(en), busy(en.NSLOT, 0), dec(en.NSLOT, 0), lastuse(en.NSLOT, 0), ticket(en.NSLOT, 0) {}
+  std::vector<uint32_t> trimto;  // pending page trims of slots that ended (applied by the GPU thread while the slot is idle)
+  explicit Sched(Engine& en) : e(en), busy(en.NSLOT, 0), dec(en.NSLOT, 0), lastuse(en.NSLOT, 0), ticket(en.NSLOT, 0), trimto(en.NSLOT, UINT32_MAX) {}
+  // A generation ended (or stopped early): its pages past npos may go back to the pool. Not a job (it would wait behind
+  // another slot's long prompt): the GPU thread applies it before its next job and before evicting anything.
+  void trim(uint32_t s, uint32_t npos) {
+    if (!threaded) { e.release(s, npos); return; }
+    std::lock_guard<std::mutex> lk(m); trimto[s] = npos; cv.notify_all();
+  }
 
   void start() { threaded = true; std::thread([this] { worker(); }).detach(); }
   // Runs f with the GPU to itself, as slot s.
@@ -844,6 +851,7 @@ struct Sched {
   // taken. GPU thread only. false: no room (past the context, or the pool is held by running generations).
   bool reserve(uint32_t s, uint32_t npos) {
     if ((npos + Engine::PAGE - 1) / Engine::PAGE > e.NPMAX) return false;
+    if (!e.reserve(s, npos)) { std::unique_lock<std::mutex> lk(m); apply_trims(lk); }
     while (!e.reserve(s, npos)) {
       std::lock_guard<std::mutex> lk(m); int v = -1;
       for (uint32_t i = 0; i < e.NSLOT; i++) if (i != s && !busy[i] && !e.spg[i].empty() && (v < 0 || lastuse[i] < lastuse[v])) v = i;
@@ -872,7 +880,7 @@ struct Sched {
       uint32_t c = cached ? cached(i, prompt) : 0;
       if (best < 0 || c > bl || (c == bl && lastuse[i] < lastuse[best])) { best = i; bl = c; }
     }
-    busy[best] = 1; nbusy++; ticket[best] = ++tickets;
+    busy[best] = 1; nbusy++; ticket[best] = ++tickets; trimto[best] = UINT32_MAX;  // its first job trims to the reused prefix itself
     return best;
   }
   void release(uint32_t s) {
@@ -886,20 +894,41 @@ struct Sched {
   bool others_decoding(uint32_t s) { std::lock_guard<std::mutex> lk(m); for (uint32_t i = 0; i < e.NSLOT; i++) if (i != s && dec[i]) return true; return false; }
   // From inside a job (GPU thread): decode steps of the generating slots for about `share` seconds (at least one), so a
   // long job does not stall them. The caller's slot must be set again after (e.cur_slot).
+  // Also runs queued jobs of decoding slots (their verify / Qwen3.5 commit / draft passes: short), so a generation that
+  // drafts does not stall behind another slot's long prompt.
   void yield(double share) {
     if (!threaded) return;
     std::unique_lock<std::mutex> lk(m);
     auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(std::max(share, 0.02));
-    while (ndec && cv.wait_until(lk, end, [&] { return !rows.empty() || !ndec; }) && ndec) steps_now(lk);  // (waiting frees m)
+    for (;;) {
+      run_dec_jobs(lk);
+      if (!ndec) break;
+      if (!cv.wait_until(lk, end, [&] { return !rows.empty() || !ndec || dec_job(); })) break;  // (waiting frees m)
+      if (!rows.empty()) steps_now(lk);
+    }
   }
   // Waits until some generation ends (its pages may be free then).
   void wait_release() { std::unique_lock<std::mutex> lk(m); uint32_t n0 = nbusy; cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return nbusy < n0; }); }
 
  private:
+  bool dec_job() { for (Job* j : jobs) if (dec[j->slot]) return true; return false; }
+  void run_dec_jobs(std::unique_lock<std::mutex>& lk) {  // GPU thread, m held
+    for (;;) {
+      auto it = std::find_if(jobs.begin(), jobs.end(), [&](Job* j) { return dec[j->slot]; });
+      if (it == jobs.end()) return;
+      Job* j = *it; jobs.erase(it);
+      lk.unlock(); e.cur_slot = j->slot; (*j->f)(); lk.lock();
+      j->done = true; cv.notify_all();
+    }
+  }
+  void apply_trims(std::unique_lock<std::mutex>& lk) {  // GPU thread, m held: idle slots' pending trims
+    for (uint32_t s = 0; s < e.NSLOT; s++) if (trimto[s] != UINT32_MAX && !busy[s]) { const uint32_t n = trimto[s]; trimto[s] = UINT32_MAX; lk.unlock(); e.release(s, n); lk.lock(); }
+  }
   void worker() {
     std::unique_lock<std::mutex> lk(m);
     for (;;) {
       cv.wait(lk, [&] { return !jobs.empty() || !rows.empty(); });
+      apply_trims(lk);
       steps_now(lk);
       if (!jobs.empty()) {
         // the oldest generation's job first: prompts are taken one after another (first tokens come in arrival order)
@@ -1068,10 +1097,10 @@ struct Generator {
           if (c0 < np) S->yield(0.5 * (now() - t1));  // generating slots get a third of the GPU meanwhile
         }
       });
-      if (st.cancelled) { st.prefill_s = now() - tp; return st; }
+      if (st.cancelled) { st.prefill_s = now() - tp; S->trim(slot, kvn + 1); return st; }
       if (!room) {
         if (S->others_decoding(slot)) { S->wait_release(); continue; }
-        st.oom = true; st.prefill_s = now() - tp; return st;
+        st.oom = true; st.prefill_s = now() - tp; S->trim(slot, kvn + 1); return st;
       }
     }
     if (dm) { dpos = std::min(dpos, c); if (!lazy_draft) { S->excl(slot, [&] { dm->prefill(h.data() + dpos, np - dpos, dpos, false); }); dpos = np; } }
@@ -1138,8 +1167,9 @@ struct Generator {
       pos += a + 1; tok = next;
       if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
     }
-    S->decoding(slot, false);
-    if (S->threaded) S->excl(slot, [&] { e.release(slot, kvn + 1); });  // pages reserved for the window / rejected drafts
+    // pages reserved for the window / rejected drafts. The decoding flag stays until Sched::release (the slot is freed):
+    // until then a request short of pages waits for this one instead of failing
+    S->trim(slot, kvn + 1); if (!S->threaded) S->decoding(slot, false);
     st.decode_s = now() - t;
     return st;
   }

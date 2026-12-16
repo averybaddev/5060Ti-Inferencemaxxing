@@ -26,6 +26,13 @@ every path; results on all test models, not just one.
 6. (done) Server (OpenAI API) + final report (results/RESULTS.md).
 7. (done: memory OC worth ~1%, bandwidth capped at ~390 GB/s) Extra (Miles): the finished engine with the memory overclocked to the max in LACT, next to stock numbers.
 
+8. (2026-12-16, Miles: put the engine on gpu1) Bonsai-27B one user (76 vs 65.5 tok/s; Q1_0 kernels), prompt cache
+   checkpoints for Qwen3.5 (follow-ups 2.15 s -> 0.1-0.2 s), `--parallel N` (paged KV pool, per-slot DeltaNet state,
+   multi pass, scheduler, server port with every RX server feature but images): 4 users 156 vs 127 tok/s.
+   Open: long Qwen3.5 prompts behind llama.cpp past ~8k tokens (16k: 1189 vs 1357 tok/s; prompt attention keeps one
+   16-row group per block); the gateway entry for gpu1 (website session, Miles's OK); no host-RAM cache of evicted
+   slots (llama-server -cram).
+
 ## Later (Miles, 2026-12-13)
 - Hybrid prompt processing: find out what llama.cpp's prefill does better (its MMQ kernels: stream-K, tile shapes,
   int8 smem layout, q8_1 quantization; flash attention) and use its techniques (or its kernels, MIT license) for

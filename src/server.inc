@@ -411,7 +411,8 @@ static int serve(Engine& e, int argc, char** argv) {
       res.set_chunked_content_provider("text/event-stream", [=](size_t, httplib::DataSink& sink) {
         auto send = [&](const json& j) { std::string s2 = "data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"; return sink.write(s2.data(), s2.size()); };
         json fin; std::string finish; Generator::Stats st; const std::function<bool()> gone = [&] { return !sink.is_writable(); };
-        run([&](const json& d) { return send(json{{"index", 0}, {"content", d.value("content", "")}, {"tokens", json::array()}, {"stop", false}, {"id_slot", 0}}); }, fin, finish, st, &gone);
+        try { run([&](const json& d) { return send(json{{"index", 0}, {"content", d.value("content", "")}, {"tokens", json::array()}, {"stop", false}, {"id_slot", 0}}); }, fin, finish, st, &gone); }
+        catch (const std::exception& ex) { send(json{{"error", {{"code", 500}, {"message", ex.what()}, {"type", "server_error"}}}}); sink.done(); return true; }
         if (st.oom) send(json::parse(ctx_full));
         if (st.oom || st.cancelled) { sink.done(); return true; }
         send(native_final(fin, st, "")); sink.done();
@@ -435,7 +436,12 @@ static int serve(Engine& e, int argc, char** argv) {
       auto send = [&](const std::string& s2) { return sink.write(s2.data(), s2.size()); };
       if (chat && !send(chunk({{"role", "assistant"}, {"content", ""}}, nullptr))) { sink.done(); return true; }
       json fin; std::string finish; Generator::Stats st; const std::function<bool()> gone = [&] { return !sink.is_writable(); };
-      run([&](const json& d) { return send(chunk(d, nullptr)); }, fin, finish, st, &gone);
+      // a throw here (e.g. the chat parser on output cut mid tool call) would only drop the connection: an error event instead
+      try { run([&](const json& d) { return send(chunk(d, nullptr)); }, fin, finish, st, &gone); }
+      catch (const std::exception& ex) {
+        send("data: " + json{{"error", {{"code", 500}, {"message", ex.what()}, {"type", "server_error"}}}}.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n");
+        sink.done(); return true;
+      }
       if (st.oom) send("data: " + ctx_full + "\n\n");
       if (st.oom || st.cancelled) { sink.done(); return true; }
       send(chunk(json::object(), finish));
