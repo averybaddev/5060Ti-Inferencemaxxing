@@ -595,11 +595,14 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   const uint32_t S = gridDim.x / NKV, hbase = (t * S + split) * NH + kvh * G;  // S splits (16, more for long sequences)
   if (p0 >= p1) { if (tid < G) { ML[(hbase + tid) * 2] = -1e30f; ML[(hbase + tid) * 2 + 1] = 0; } return; }
   for (uint32_t i = tid; i < G * HD / 4; i += 256) qv[i / (HD / 4)][i % (HD / 4)] = ptr<const float4>(pc.a[0])[((size_t)t * NH + kvh * G + i / (HD / 4)) * (QS / 4) + i % (HD / 4)];
+  __shared__ uint32_t ptl[34];  // this chunk's KV pages (chunk <= 8192 positions), as cell bases
+  const uint32_t pg0 = p0 >> 8;
+  for (uint32_t i = tid; i <= ((p1 - 1) >> 8) - pg0; i += 256) ptl[i] = c_pt[sl * c_npmax + pg0 + i] << 8;
   __syncthreads();
   const uint32_t g = tid / LP, l = tid % LP;
   for (uint32_t pb = p0; pb < p1; pb += PP) {  // LP lanes per position, 8 dims each; whole warps iterate (shuffles below)
     const uint32_t p = pb + g; const bool ok = p < p1;
-    float kf[8], ks = 0; if (ok) kv8dims<KV8, HD>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + kvcell(sl, p), l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
+    float kf[8], ks = 0; if (ok) kv8dims<KV8, HD>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + (ptl[(p >> 8) - pg0] | (p & 255)), l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
     float s[G];
 #pragma unroll
     for (int hh = 0; hh < G; hh++) {
@@ -627,7 +630,7 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
 #pragma unroll
   for (int hh = 0; hh < G; hh++) for (int e = 0; e < 8; e++) o[hh][e] = 0;
   for (uint32_t p = p0 + r; p < p1; p += PP) {
-    float vf[8], vs; kv8dims<KV8, HD>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + kvcell(sl, p), c, vf, vs);
+    float vf[8], vs; kv8dims<KV8, HD>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + (ptl[(p >> 8) - pg0] | (p & 255)), c, vf, vs);
 #pragma unroll
     for (int hh = 0; hh < G; hh++) { float wgt = sc[hh * MC + p - p0] * vs; for (int e = 0; e < 8; e++) o[hh][e] += wgt * vf[e]; }
   }

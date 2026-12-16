@@ -1164,6 +1164,7 @@ int main(int argc, char** argv) {
   Engine e; double t0 = now();
   for (int i = 3; i + 1 < argc; i++) if (std::string(argv[i]) == "--parallel") e.NSLOT = std::max(1, atoi(argv[i + 1]));  // read before load
   if (cmd == "multitest") e.NSLOT = getenv("OURS_MT_N") ? atoi(getenv("OURS_MT_N")) : 3;
+  if (cmd == "multibench") e.NSLOT = atoi(argv[4]);
   if (e.NSLOT > Engine::RTMAX) die("--parallel: at most 16");
   // OURS_CTX: the context per user; one sequence may use the whole pool (OURS_CTX * NSLOT positions), as llama-server -kvu
   e.load(argv[2], (getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096) * e.NSLOT); e.pipelines(); e.record(cmd == "check" || cmd == "pfcmp");  // with the logits copy to the host
@@ -1309,6 +1310,19 @@ int main(int argc, char** argv) {
     printf("{\"slots\": %u, \"steps\": %u, \"interleaved_exact\": \"%u/%u\", \"gpu_argmax_ok\": \"%u/%u\", \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"pass\": %s}\n",
            N, K, same, N, gpu_ok, N * K, (double)top1 / (N * K), mkl, kl_max, pass ? "true" : "false");
     return pass ? 0 : 1;
+  } else if (cmd == "multibench") {  // ours multibench <model> <depth> <slots>: ms of one decode step vs one multi pass of T = 2..slots rows
+    const uint32_t d = atoi(argv[3]), N = e.NSLOT; std::vector<int32_t> toks(d + 64); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
+    for (uint32_t s = 0; s < N; s++) { if (!e.reserve(s, d + 64)) die("pool too small"); e.cur_slot = s; e.prefill(toks.data(), d, 0, false); }
+    e.prewarm_multi();
+    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    std::vector<double> ts; e.cur_slot = 0;
+    for (int r = 0; r < 12; r++) { double t = now(); e.feed(toks[d], d); ts.push_back(now() - t); }
+    printf("T=1 (decode step)  %.2f ms\n", med(ts) * 1e3);
+    for (uint32_t T = 2; T <= N; T++) {
+      std::vector<uint32_t> rows; std::vector<bool> lg(T, false); for (uint32_t s = 0; s < T; s++) rows.insert(rows.end(), {(uint32_t)toks[d], d, s});
+      ts.clear(); for (int r = 0; r < 12; r++) { double t = now(); e.multi(rows, lg); ts.push_back(now() - t); }
+      printf("T=%u (multi)  %.2f ms  -> %.1f tok/s total\n", T, med(ts) * 1e3, T / med(ts));
+    }
   } else if (cmd == "mvsynth") {  // ours mvsynth <model> <type> <mode>: DRAM-streaming GB/s of one matvec shape per K (weights: any bytes of the model)
     const uint32_t ty = atoi(argv[3]); const int mode = atoi(argv[4]); e.quant(e.x, 0, 16384);
     const double bpw = ty == GGML_Q1_0 ? 1.125 : ty == GGML_Q2_0 ? 2.25 : ty == GGML_Q6_K ? 6.5625 : ty == GGML_Q3_K ? 3.4375 : 4.5;
