@@ -19,8 +19,9 @@ template <int MODE> static Kern mv_one(uint32_t K, uint32_t W) {
 }
 template <int MODE> static Kern mvb_one(uint32_t K) {
   Kern k{}; k.block = dim3(256); k.wpb = 8; k.rpw = 1;
+  if (MV_TY == GGML_Q1_0) { if (getenv("OURS_MVB1")) k.rpw = MVB1_R; else { k.block = dim3(32 * MVT_W); k.wpb = MVT_W; k.rpw = 16; } }
   switch (K) {
-#define X(KK) case KK: k.f = (const void*)k_mvb<MV_TY, MODE, KK, 8>; break;
+#define X(KK) case KK: k.f = MV_TY == GGML_Q1_0 ? (getenv("OURS_MVB1") ? (const void*)k_mvb_q1<MODE, KK> : (const void*)k_mvb_q1t<MODE, KK>) : (const void*)k_mvb<MV_TY, MODE, KK, 8>; break;
     KLIST
 #undef X
     default: fprintf(stderr, "no batched matvec kernel for K = %u (add it to KLIST)\n", K); exit(1);

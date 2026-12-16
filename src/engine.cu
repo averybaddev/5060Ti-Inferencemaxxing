@@ -396,7 +396,9 @@ struct Engine {
   uint32_t ksplit = getenv("OURS_KSPLIT") ? atoi(getenv("OURS_KSPLIT")) : 3;
   // split: K is cut in `split` parts (v2 kernels, add only); the parts beyond the first go to PG for the next quant_rows
   // in = 0: the input is PQ8 / PD8 / PS32 (k_quant_rows); else a glu() output (x8 [UB][K], xd, x32 after it)
+  uint32_t mvrows = 0;  // Qwen3.5 verify passes of <= mvrows tokens: batched matvecs (one weight read per 8 tokens) instead of GEMMs
   void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo, uint32_t split = 1, uint64_t in = 0) {
+    if (T <= mvrows && !in && ldo == m.rows) { mvb(m, add ? 1 : 0, T, out); return; }
     if (!P.count(gk(m, add))) {  // shortcut: formats without a prefill GEMM use batched matvecs (8 tokens per weight pass); slow
       if (in || ldo != m.rows) die("gemm fallback: unsupported input / output layout");
       mvb(m, add ? 1 : 0, T, out); return;
@@ -431,7 +433,11 @@ struct Engine {
     if (!vout) { CK(cudaHostAlloc(&vout, VT * 4, cudaHostAllocMapped)); uint32_t* d; CK(cudaHostGetDevicePointer(&d, vout, 0)); vout_a = (uint64_t)d; }
     // up to vmv tokens: batched matvecs (each extra token costs ~1.3 ms on Qwen3-4B), more: the tensor-core prefill path (~12.5 ms)
     static const uint32_t vmv = getenv("OURS_VMV") ? atoi(getenv("OURS_VMV")) : 4;
-    if (T > vmv || hybrid) { prefill_ub(toks, T, pos, false, hybrid); quant_rows(PX, out_norm, D, T); gemm(head, false, T, PLOG, NV); }
+    static const uint32_t vmvh = getenv("OURS_VMVH") ? atoi(getenv("OURS_VMVH")) : 16;  // measured on Bonsai-27B: <= 16 batched matvecs, more GEMMs
+    if (T > vmv || hybrid) {
+      mvrows = hybrid && T <= vmvh ? T : 0;
+      prefill_ub(toks, T, pos, false, hybrid); quant_rows(PX, out_norm, D, T); gemm(head, false, T, PLOG, NV); mvrows = 0;
+    }
     else {
       set_state(1, &pos, 1); set_state(2 + pos, (const uint32_t*)toks, T);
       PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; e.u2 = D; dispatch("embed", T, e);
@@ -465,7 +471,7 @@ struct Engine {
     for (uint32_t c0 = 0; c0 < T; c0 += MVB_NC) {
       pc.a[4] = PQ8 + (uint64_t)c0 * m.K; pc.a[5] = PD8 + (uint64_t)c0 * m.K / 8; pc.a[8] = PS16 + (uint64_t)c0 * m.K / 4;
       pc.a[6] = out + (uint64_t)c0 * m.rows * 4; pc.u2 = std::min<uint32_t>(MVB_NC, T - c0);
-      dispatch(k, (m.rows + 7) / 8, pc);
+      dispatch(k, (m.rows + P[k].wpb * P[k].rpw - 1) / (P[k].wpb * P[k].rpw), pc);
     }
   }
   const float* verify_logits(uint32_t T) {  // [T][NV] of the last verify pass
@@ -540,7 +546,8 @@ struct Engine {
       quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D, ksplit);
       }
       quant_rows(PX, y.ffn_norm, D, T);
-      if (glu) { glu_ffn(y, T); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1, PGLU); }  // the last layer's sum has no quant_rows after it
+      if (T <= mvrows) { mvb(y.gate, 2, T, PG, &y.up); quant_rows(PG, 0, F, T); gemm(y.down, true, T, PX, D); }
+      else if (glu) { glu_ffn(y, T); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1, PGLU); }  // the last layer's sum has no quant_rows after it
       else {
         gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F);
         quant_rows(PG, 0, F, T, PU); gemm(y.down, true, T, PX, D, l + 1 < NL ? ksplit : 1);

@@ -416,6 +416,91 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
   }
 }
 
+// ---- Q1_0 batched matvec (verify passes, several sequences): up to MVB_NC columns per weight read ----
+// k_mvb re-reads a unit's 128 x bytes per column from L1 for 16 weight bytes (and lanes at a 128-byte stride conflict on
+// banks): ~20 ms per column on Bonsai-27B. Here, as in k_mv, a lane holds the same units of R rows (x loads shared by
+// them), and x comes from shared memory one slot of 32 units (4096 positions) at a time, for all columns: 16-byte groups
+// rotated by unit (conflict-free), xd and the pair sums of xs as one float4 per unit. Same inputs / outputs as k_mvb.
+constexpr int MVB1_R = 2;
+template <int MODE, int K>
+__global__ void __launch_bounds__(256) k_mvb_q1(PC pc) {
+  constexpr int TU = K / 128, J = (TU + 31) / 32, NM = MODE == 2 ? 2 : 1, R = MVB1_R, A = NM * R;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const uint32_t rows = pc.u0, rg = blockIdx.x * 8 + warp, nc = pc.u2, ldo = pc.u3;
+  pdl_trigger();
+  uint4 w[A][J]; uint16_t dd[A][J];
+#pragma unroll
+  for (int a = 0; a < A; a++)
+#pragma unroll
+    for (int j = 0; j < J; j++) {
+      const int u = lane + 32 * j; const uint32_t row = min(rg * R + a % R, rows - 1);
+      if (u >= TU) continue;
+      const size_t b = (size_t)row * TU + u;
+      w[a][j] = __ldcs(ptr<const uint4>(a >= R ? pc.a[2] : pc.a[0]) + b); dd[a][j] = __ldg(ptr<const uint16_t>(a >= R ? pc.a[3] : pc.a[1]) + b);
+    }
+  pdl_wait();
+  __shared__ int4 sx[MVB_NC][32 * 8]; __shared__ float4 sd[MVB_NC][32], ss[MVB_NC][32];
+  const int8_t* X8 = ptr<const int8_t>(pc.a[4]); const float* XD = ptr<const float>(pc.a[5]); const float* XS = ptr<const float>(pc.a[8]);
+  float acc[MVB_NC][A];
+#pragma unroll
+  for (int c = 0; c < MVB_NC; c++)
+#pragma unroll
+    for (int a = 0; a < A; a++) acc[c][a] = 0;
+#pragma unroll
+  for (int j = 0; j < J; j++) {
+    const int units = min(32, TU - 32 * j);
+    if (j) __syncthreads();
+    for (int i = threadIdx.x; i < (int)nc * units * 8; i += 256) {  // x8: column c, unit ul, group g -> slot ul * 8 + (g + ul) % 8
+      const int c = i / (units * 8), ul = (i / 8) % units, g = i % 8;
+      sx[c][ul * 8 + ((g + ul) & 7)] = *(const int4*)(X8 + (size_t)c * K + (size_t)(32 * j + ul) * 128 + 16 * g);
+    }
+    for (int i = threadIdx.x; i < (int)nc * units; i += 256) {
+      const int c = i / units, ul = i % units, u = 32 * j + ul;
+      sd[c][ul] = *(const float4*)(XD + (size_t)c * (K / 32) + 4 * u);
+      const float4 s0 = *(const float4*)(XS + (size_t)c * (K / 16) + 8 * u), s1 = *(const float4*)(XS + (size_t)c * (K / 16) + 8 * u + 4);
+      ss[c][ul] = make_float4(s0.x + s0.y, s0.z + s0.w, s1.x + s1.y, s1.z + s1.w);
+    }
+    __syncthreads();
+    if (lane >= units) continue;
+#pragma unroll
+    for (int c = 0; c < MVB_NC; c++) {
+      if (c >= (int)nc) break;
+      int4 x[8];
+#pragma unroll
+      for (int g = 0; g < 8; g++) x[g] = sx[c][lane * 8 + ((g + lane) & 7)];
+      const float4 xd = sd[c][lane], xs = ss[c][lane];
+      const float xdv[4] = {xd.x, xd.y, xd.z, xd.w}, xsv[4] = {xs.x, xs.y, xs.z, xs.w};
+#pragma unroll
+      for (int a = 0; a < A; a++) {
+        const uint4 q = w[a][j]; float t = 0;
+#pragma unroll
+        for (int cc = 0; cc < 4; cc++) {
+          int s1 = 0;
+#pragma unroll
+          for (int k = 0; k < 4; k++) {
+            s1 = __dp4a((int)((wd(q, cc) >> k) & 0x01010101u), i4(x[2 * cc], k), s1);
+            s1 = __dp4a((int)((wd(q, cc) >> (k + 4)) & 0x01010101u), i4(x[2 * cc + 1], k), s1);
+          }
+          t += 2.f * xdv[cc] * s1 - xsv[cc];
+        }
+        acc[c][a] += h2f(dd[a][j]) * t;
+      }
+    }
+  }
+  float* O = ptr<float>(pc.a[6]);
+#pragma unroll
+  for (int c = 0; c < MVB_NC; c++) {
+    if (c >= (int)nc) break;
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      float v = warp_sum(acc[c][r]);
+      if (MODE == 2) { float u2 = warp_sum(acc[c][R + r]); v = v / (1.f + expf(-v)) * u2; }
+      const uint32_t row = rg * R + r;
+      if (lane == 0 && row < rows) { float* o = O + (size_t)c * ldo + row; *o = MODE == 1 ? *o + v : v; }
+    }
+  }
+}
+
 // ---- QK norm + RoPE + KV store (f16 KV) ----
 // Block h: [0, NH) query heads, [NH, NH+NKV) key heads (optional RMSNorm, then RoPE), [NH+NKV, NH+2NKV) value heads (copied).
 // a0 q, a1 k, a2 v, a3 q_norm w, a4 k_norm w, a5 K cache, a6 V cache (this layer: [kvh][ctx][HD] halves), a8 rope freq per pair.
@@ -796,6 +881,115 @@ __device__ __forceinline__ void mma32(int* c, const uint32_t* a, const uint32_t*
 __device__ __forceinline__ void mma16(int* c, const uint32_t* a, uint32_t b) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b));
+}
+
+// ---- Q1_0 batched matvec on tensor cores (verify passes, several sequences): up to 8 columns, int8 mma m16n8k32 ----
+// A warp owns 16 rows (x NM matrices) over all of K; the block's 4 warps share x, staged in shared memory one slot of
+// 4096 positions at a time. The mma's 32 k slots are one 32-position chunk (one x scale), permuted so that a lane's 8
+// slots are byte q = lane % 4 of the row's chunk word (repacked: byte q, bit k = position 4k + q): its A fragment is two
+// nibbles spread to 0/1 bytes; x is stored permuted to match (8 bytes per lane, one 64-bit load). Per chunk:
+// t += 2 xd * (bits . x8) - (xs pair); per 128 block: acc += d * t, as k_mv computes it.
+#ifndef MVT_SB
+#define MVT_SB 16
+#endif
+#ifndef MVT_GG
+#define MVT_GG 4
+#endif
+constexpr int MVT_W = 4, MVT_G = MVT_GG, SB = MVT_SB;  // warps per block (16 rows each), 128-position blocks per weight-load group (/ NM) / per x slot
+__device__ __forceinline__ uint32_t spread4(uint32_t n) { return (n * 0x00204081u) & 0x01010101u; }
+__device__ __forceinline__ void tr4(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t* o) {  // 4x4 byte transpose
+  const uint32_t ab0 = __byte_perm(a, b, 0x5140), ab1 = __byte_perm(a, b, 0x7362), cd0 = __byte_perm(c, d, 0x5140), cd1 = __byte_perm(c, d, 0x7362);
+  o[0] = __byte_perm(ab0, cd0, 0x5410); o[1] = __byte_perm(ab0, cd0, 0x7632); o[2] = __byte_perm(ab1, cd1, 0x5410); o[3] = __byte_perm(ab1, cd1, 0x7632);
+}
+template <int MODE, int K>
+__global__ void __launch_bounds__(32 * MVT_W) k_mvb_q1t(PC pc) {
+  constexpr int TU = K / 128, NM = MODE == 2 ? 2 : 1, G = MVT_G, NG = (TU + G - 1) / G;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
+  const uint32_t rows = pc.u0, nc = pc.u2, ldo = pc.u3, r0 = (blockIdx.x * MVT_W + warp) * 16;
+  const uint32_t ra = min(r0 + g, rows - 1), rb = min(r0 + g + 8, rows - 1);
+  pdl_trigger();
+  uint4 wv[G][NM][2], wn[G][NM][2]; uint16_t dv[G][NM][2], dn[G][NM][2];  // current / next group (registers)
+  auto load = [&](int gi, uint4 (&W)[G][NM][2], uint16_t (&D)[G][NM][2]) {
+#pragma unroll
+    for (int b = 0; b < G; b++) {
+      const int u = gi * G + b; if (u >= TU) continue;
+#pragma unroll
+      for (int m = 0; m < NM; m++) {
+        const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint16_t* H = ptr<const uint16_t>(m ? pc.a[3] : pc.a[1]);
+        W[b][m][0] = __ldcs(Q + (size_t)ra * TU + u); W[b][m][1] = __ldcs(Q + (size_t)rb * TU + u);
+        D[b][m][0] = __ldg(H + (size_t)ra * TU + u); D[b][m][1] = __ldg(H + (size_t)rb * TU + u);
+      }
+    }
+  };
+  load(0, wv, dv);
+  pdl_wait();
+  __shared__ uint2 sx[SB * 4][8][4];   // [chunk in slot][column][lane q]: bytes of positions 4i+q (.x) and 16+4i+q (.y)
+  __shared__ float2 sd[SB * 4][4], ss[SB * 4][4];  // [chunk][q]: 2 xd and the xs pair sum of columns 2q, 2q+1
+  const int8_t* X8 = ptr<const int8_t>(pc.a[4]); const float* XD = ptr<const float>(pc.a[5]); const float* XS = ptr<const float>(pc.a[8]);
+  float acc[NM][4];
+#pragma unroll
+  for (int m = 0; m < NM; m++) for (int e = 0; e < 4; e++) acc[m][e] = 0;
+#pragma unroll 1
+  for (int gi = 0; gi < NG; gi++) {
+    if ((gi * G) % SB == 0) {  // a new slot of SB blocks: stage its x
+      const int c0 = gi * G * 4, nch = min(SB * 4, K / 32 - c0);
+      if (gi) __syncthreads();
+      for (int i = threadIdx.x; i < nch * 8; i += 32 * MVT_W) {
+        const int ch = i >> 3, col = i & 7; uint32_t o[8];
+        if (col < (int)nc) {
+          const int4 x0 = *(const int4*)(X8 + (size_t)col * K + (c0 + ch) * 32), x1 = *(const int4*)(X8 + (size_t)col * K + (c0 + ch) * 32 + 16);
+          tr4(x0.x, x0.y, x0.z, x0.w, o); tr4(x1.x, x1.y, x1.z, x1.w, o + 4);
+        } else for (int e = 0; e < 8; e++) o[e] = 0;
+#pragma unroll
+        for (int qq = 0; qq < 4; qq++) sx[ch][col][qq] = make_uint2(o[qq], o[4 + qq]);
+      }
+      for (int i = threadIdx.x; i < nch * 8; i += 32 * MVT_W) {
+        const int ch = i >> 3, col = i & 7; float d2 = 0, s2 = 0;
+        if (col < (int)nc) { d2 = 2.f * XD[(size_t)col * (K / 32) + c0 + ch]; s2 = XS[(size_t)col * (K / 16) + 2 * (c0 + ch)] + XS[(size_t)col * (K / 16) + 2 * (c0 + ch) + 1]; }
+        if (col & 1) { sd[ch][col >> 1].y = d2; ss[ch][col >> 1].y = s2; } else { sd[ch][col >> 1].x = d2; ss[ch][col >> 1].x = s2; }
+      }
+      __syncthreads();
+    }
+    if (gi + 1 < NG) load(gi + 1, wn, dn);
+#pragma unroll
+    for (int b = 0; b < G; b++) {
+      const int u = gi * G + b; if (u >= TU) break;
+      float tt[NM][4];
+#pragma unroll
+      for (int m = 0; m < NM; m++) for (int e = 0; e < 4; e++) tt[m][e] = 0;
+#pragma unroll
+      for (int c = 0; c < 4; c++) {
+        const int ch = (u % SB) * 4 + c;
+        const uint2 bx = sx[ch][g][q]; const uint32_t bf[2] = {bx.x, bx.y};
+        const float2 d2 = sd[ch][q], s2 = ss[ch][q];
+#pragma unroll
+        for (int m = 0; m < NM; m++) {
+          const uint32_t ya = (wd(wv[b][m][0], c) >> (8 * q)) & 0xFF, yb = (wd(wv[b][m][1], c) >> (8 * q)) & 0xFF;
+          const uint32_t af[4] = {spread4(ya & 15), spread4(yb & 15), spread4(ya >> 4), spread4(yb >> 4)};
+          int cc[4] = {0, 0, 0, 0}; mma32(cc, af, bf);
+          tt[m][0] += d2.x * cc[0] - s2.x; tt[m][1] += d2.y * cc[1] - s2.y; tt[m][2] += d2.x * cc[2] - s2.x; tt[m][3] += d2.y * cc[3] - s2.y;
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < NM; m++) {
+        const float da = h2f(dv[b][m][0]), db = h2f(dv[b][m][1]);
+        acc[m][0] += da * tt[m][0]; acc[m][1] += da * tt[m][1]; acc[m][2] += db * tt[m][2]; acc[m][3] += db * tt[m][3];
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < G; b++)
+#pragma unroll
+      for (int m = 0; m < NM; m++) { wv[b][m][0] = wn[b][m][0]; wv[b][m][1] = wn[b][m][1]; dv[b][m][0] = dn[b][m][0]; dv[b][m][1] = dn[b][m][1]; }
+  }
+  float* O = ptr<float>(pc.a[6]);
+#pragma unroll
+  for (int e = 0; e < 4; e++) {
+    const uint32_t row = r0 + g + (e >> 1) * 8, col = 2 * q + (e & 1);
+    if (row >= rows || col >= nc) continue;
+    float v = acc[0][e];
+    if (MODE == 2) v = v / (1.f + expf(-v)) * acc[NM - 1][e];
+    float* o = O + (size_t)col * ldo + row; *o = MODE == 1 ? *o + v : v;
+  }
 }
 
 template <int TY, bool ADD>
