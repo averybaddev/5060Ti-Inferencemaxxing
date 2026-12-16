@@ -32,7 +32,7 @@ every path; results on all test models, not just one.
   prefill while keeping ours for decode. Feasible in principle: prefill is a separate path (`prefill_ub`) that only
   has to leave the same KV cache and hidden state behind. Targets: Qwen3-4B 7365 vs 7515, Qwen3.5-0.8B 23063 vs 23837,
   Llama-3.2-3B 9313 vs 9502, Qwen3-8B Q3_K 3489 vs 3531.
-- Site entries (website session's list, 2026-12-13; 1-6 done in both engines' ours-server; 7 done in the RX engine, rx6400-llm dbc8dee: --parallel N, batched decode, paged KV pool; 9 Gemma 4 E2B/E4B + Q4_0 done in the RX engine, 32041c4 — phi3 still open, later per Miles): 7. several requests
+- Site entries (website session's list, 2026-12-13; 1-6 done in both engines' ours-server; 7 done in the RX engine, rx6400-llm dbc8dee: --parallel N, batched decode, paged KV pool; 9 Gemma 4 E2B/E4B + Q4_0 done, 32041c4; 8 image input (Gemma 4, --mmproj, CPU encoder) done, 2a61874; phi3 / Phi-4 mini + Q5_K done, aedc831; /completion done, 0e78072 — all in the RX engine): 7. several requests
   at once (batched decoding, 4 slots + 1 reserved on gpu2); 8. image content (image_url) for vision models; 9. Gemma 4
   E2B/E4B (gemma4: 512/256 head dims, SWA 512, shared KV layers, per-layer embeddings, softcap), Q4_0, phi3 (Phi-4 mini).
   Mostly for the RX 6400 engine (gpu2 lane). Miles will switch on ultracode for these.
