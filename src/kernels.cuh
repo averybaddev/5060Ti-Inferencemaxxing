@@ -1199,36 +1199,37 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) { __half2 h = __fl
 // AKT keys go through a 2-stage cp.async pipeline (int8 KV: converted to f16 by the loading threads instead). Keys >= nk
 // are zero-filled: P * NaN of a stale row would be NaN.
 constexpr int AKT = 64, ARS = 136, AWT = 2;  // keys per tile; smem row stride in halves (272 B); 16-row groups per block
-__host__ __device__ constexpr int attn_smem() { return 2 * 2 * AKT * ARS * 2; }
-template <int G, bool KV8>
-__global__ void __launch_bounds__(32 * G * AWT) k_attn_prefill(PC pc) {
+template <int HD = 128, int KT = AKT> __host__ __device__ constexpr int attn_smem() { return 2 * 2 * KT * (HD + 8) * 2; }
+// HD 256 (Qwen3.5): QS = 2 HD (q | gate per head: the output is gated, as attn_merge does), KT 32 keys, WT 1 row group
+template <int G, bool KV8, int HD = 128, int QS = 128, int KT = AKT, int WT = AWT>
+__global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
   pdl_trigger(); pdl_wait();
   extern __shared__ __align__(16) uint8_t asm_[];
-  constexpr int NT = 32 * G * AWT;
-  const uint32_t NH = pc.u1, NKV = pc.u2, T = pc.u3, ctx = pc.u0, kvh = blockIdx.x, t0 = (gridDim.y - 1 - blockIdx.y) * 16 * AWT;
+  constexpr int NT = 32 * G * WT, RS = HD + 8;  // RS: smem row stride in halves
+  const uint32_t NH = pc.u1, NKV = pc.u2, T = pc.u3, ctx = pc.u0, kvh = blockIdx.x, t0 = (gridDim.y - 1 - blockIdx.y) * 16 * WT;
   const uint32_t p0 = ptr<uint32_t>(pc.a[7])[1], sl = (uint32_t)pc.a[4];  // a4: slot (its page table)
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, tg = lane & 3, h = kvh * G + warp % G;
   const uint32_t r0 = t0 + 16 * (warp / G);  // this warp's first row
-  const uint32_t nk = p0 + min(t0 + 16 * AWT, T), nkw = p0 + min(r0 + 16, T);  // keys of the block / of this warp
-  auto Kst = [&](int b) { return (__half*)asm_ + b * 2 * AKT * ARS; };
+  const uint32_t nk = p0 + min(t0 + 16 * WT, T), nkw = p0 + min(r0 + 16, T);  // keys of the block / of this warp
+  auto Kst = [&](int b) { return (__half*)asm_ + b * 2 * KT * RS; };
   auto issue = [&](uint32_t k0, int b) {
-    __half* Ks = Kst(b); __half* Vs = Ks + AKT * ARS;
-    for (uint32_t i = threadIdx.x; i < AKT * 16; i += NT) {  // 16-byte pieces: key r, dims 8c..8c+7
-      uint32_t r = i / 16, c = i % 16, kp = k0 + r; size_t row = (size_t)kvh * ctx + kvcell(sl, min(kp, nk - 1));
+    __half* Ks = Kst(b); __half* Vs = Ks + KT * RS;
+    for (uint32_t i = threadIdx.x; i < KT * (HD / 8); i += NT) {  // 16-byte pieces: key r, dims 8c..8c+7
+      uint32_t r = i / (HD / 8), c = i % (HD / 8), kp = k0 + r; size_t row = (size_t)kvh * ctx + kvcell(sl, min(kp, nk - 1));
       if (!KV8) {
         const uint32_t n = kp < nk ? 16 : 0;  // src size 0: zero fill
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"((uint32_t)__cvta_generic_to_shared(Ks + r * ARS + 8 * c)), "l"(ptr<const uint4>(pc.a[1]) + row * 16 + c), "r"(n));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"((uint32_t)__cvta_generic_to_shared(Vs + r * ARS + 8 * c)), "l"(ptr<const uint4>(pc.a[2]) + row * 16 + c), "r"(n));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"((uint32_t)__cvta_generic_to_shared(Ks + r * RS + 8 * c)), "l"(ptr<const uint4>(pc.a[1]) + row * (HD / 8) + c), "r"(n));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"((uint32_t)__cvta_generic_to_shared(Vs + r * RS + 8 * c)), "l"(ptr<const uint4>(pc.a[2]) + row * (HD / 8) + c), "r"(n));
       } else {
 #pragma unroll
         for (int s = 0; s < 2; s++) {
           uint64_t base = s ? pc.a[2] : pc.a[1]; uint4 kv = make_uint4(0, 0, 0, 0);
           if (kp < nk) {
-            uint2 q = ptr<const uint2>(base)[row * 16 + c]; float sc = __half2float(ptr<const __half>(base + (uint64_t)NKV * ctx * 128)[row * 4 + c / 4]);
+            uint2 q = ptr<const uint2>(base)[row * (HD / 8) + c]; float sc = __half2float(ptr<const __half>(base + (uint64_t)NKV * ctx * HD)[row * (HD / 32) + c / 4]);
             kv = make_uint4(pack_h2((int8_t)q.x * sc, (int8_t)(q.x >> 8) * sc), pack_h2((int8_t)(q.x >> 16) * sc, (int8_t)(q.x >> 24) * sc),
                             pack_h2((int8_t)q.y * sc, (int8_t)(q.y >> 8) * sc), pack_h2((int8_t)(q.y >> 16) * sc, (int8_t)(q.y >> 24) * sc));
           }
-          *(uint4*)((s ? Vs : Ks) + r * ARS + 8 * c) = kv;
+          *(uint4*)((s ? Vs : Ks) + r * RS + 8 * c) = kv;
         }
       }
     }
@@ -1236,45 +1237,45 @@ __global__ void __launch_bounds__(32 * G * AWT) k_attn_prefill(PC pc) {
   };
   issue(0, 0);
   // Q fragments: rows r0 + g (+8), 8 chunks of 16 dims
-  uint32_t qa[8][4];
+  uint32_t qa[HD / 16][4];
   {
     const float* Q = ptr<const float>(pc.a[0]);
     const uint32_t ra = min(r0 + g, T - 1), rb = min(r0 + g + 8, T - 1);
-    const float* qa_ = Q + ((size_t)ra * NH + h) * 128; const float* qb_ = Q + ((size_t)rb * NH + h) * 128;
+    const float* qa_ = Q + ((size_t)ra * NH + h) * QS; const float* qb_ = Q + ((size_t)rb * NH + h) * QS;
 #pragma unroll
-    for (int kc = 0; kc < 8; kc++) {
+    for (int kc = 0; kc < HD / 16; kc++) {
       int d = kc * 16 + tg * 2;
       float2 a0 = *(const float2*)(qa_ + d), b0 = *(const float2*)(qb_ + d), a1 = *(const float2*)(qa_ + d + 8), b1 = *(const float2*)(qb_ + d + 8);
       qa[kc][0] = pack_h2(a0.x, a0.y); qa[kc][1] = pack_h2(b0.x, b0.y); qa[kc][2] = pack_h2(a1.x, a1.y); qa[kc][3] = pack_h2(b1.x, b1.y);
     }
   }
   // O accumulates in f16 (as llama.cpp does: f32 accumulation is half rate on GeForce); S = Q K^T stays f32
-  uint32_t o[16][2] = {};  // half2: row g / g + 8, dims j*8 + 2tg, +1
+  uint32_t o[HD / 8][2] = {};  // half2: row g / g + 8, dims j*8 + 2tg, +1
   float m[2] = {-1e30f, -1e30f}, l[2] = {0, 0};
-  const float scale = 0.08838834764831845f;
+  const float scale = HD == 128 ? 0.08838834764831845f : 0.0625f;  // 1 / sqrt(HD)
   const uint32_t qpa = p0 + r0 + g, qpb = qpa + 8;
   const int mi = lane >> 3, rr = lane & 7;
-  for (uint32_t k0 = 0, it = 0; k0 < nk; k0 += AKT, it++) {
+  for (uint32_t k0 = 0, it = 0; k0 < nk; k0 += KT, it++) {
     const int b = it & 1;
-    if (k0 + AKT < nk) { issue(k0 + AKT, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
+    if (k0 + KT < nk) { issue(k0 + KT, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
     __syncthreads();
     if (k0 < nkw) {  // warp-uniform: the first row group needs fewer keys
-      const __half* Ks = Kst(b); const __half* Vs = Ks + AKT * ARS;
+      const __half* Ks = Kst(b); const __half* Vs = Ks + KT * RS;
       // S = Q K^T: 16 rows x AKT keys; K B-fragments by ldmatrix (rows = keys, 4 matrices = 32 dims)
-      float s[AKT / 8][4];
+      float s[KT / 8][4];
 #pragma unroll
-      for (int j = 0; j < AKT / 8; j++) {
+      for (int j = 0; j < KT / 8; j++) {
         s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0;
 #pragma unroll
-        for (int kc = 0; kc < 8; kc += 2) {
-          uint32_t kb[4]; ldsm4(kb, Ks + (j * 8 + rr) * ARS + kc * 16 + mi * 8);
+        for (int kc = 0; kc < HD / 16; kc += 2) {
+          uint32_t kb[4]; ldsm4(kb, Ks + (j * 8 + rr) * RS + kc * 16 + mi * 8);
           mma_f16(s[j], qa[kc], kb); mma_f16(s[j], qa[kc + 1], kb + 2);
         }
       }
       float mx[2] = {-1e30f, -1e30f};
-      const bool full = k0 + AKT <= qpa + 1;  // no masking in this tile for row a (hence b)
+      const bool full = k0 + KT <= qpa + 1;  // no masking in this tile for row a (hence b)
 #pragma unroll
-      for (int j = 0; j < AKT / 8; j++)
+      for (int j = 0; j < KT / 8; j++)
 #pragma unroll
         for (int e = 0; e < 4; e++) {
           uint32_t kp = k0 + j * 8 + tg * 2 + (e & 1), qp = e < 2 ? qpa : qpb;
@@ -1289,22 +1290,22 @@ __global__ void __launch_bounds__(32 * G * AWT) k_attn_prefill(PC pc) {
 #pragma unroll
       {
         const __half2 ca = __float2half2_rn(cf[0]), cb = __float2half2_rn(cf[1]);
-        for (int j = 0; j < 16; j++) { *(__half2*)&o[j][0] = __hmul2(*(__half2*)&o[j][0], ca); *(__half2*)&o[j][1] = __hmul2(*(__half2*)&o[j][1], cb); }
+        for (int j = 0; j < HD / 8; j++) { *(__half2*)&o[j][0] = __hmul2(*(__half2*)&o[j][0], ca); *(__half2*)&o[j][1] = __hmul2(*(__half2*)&o[j][1], cb); }
       }
-      uint32_t pa[AKT / 16][4];  // P as A fragments: chunks of 16 keys
+      uint32_t pa[KT / 16][4];  // P as A fragments: chunks of 16 keys
 #pragma unroll
-      for (int j = 0; j < AKT / 8; j++) {
+      for (int j = 0; j < KT / 8; j++) {
         float p0_ = __expf(s[j][0] - m[0]), p1_ = __expf(s[j][1] - m[0]), p2_ = __expf(s[j][2] - m[1]), p3_ = __expf(s[j][3] - m[1]);
         l[0] += p0_ + p1_; l[1] += p2_ + p3_;
         pa[j / 2][(j & 1) * 2] = pack_h2(p0_, p1_); pa[j / 2][(j & 1) * 2 + 1] = pack_h2(p2_, p3_);
       }
       // O += P V: V B-fragments via ldmatrix.trans
 #pragma unroll
-      for (int kc = 0; kc < AKT / 16; kc++)
+      for (int kc = 0; kc < KT / 16; kc++)
 #pragma unroll
-        for (int nd = 0; nd < 8; nd++) {  // dims nd*16 .. +15 = n-tiles 2nd, 2nd+1
+        for (int nd = 0; nd < HD / 16; nd++) {  // dims nd*16 .. +15 = n-tiles 2nd, 2nd+1
           uint32_t b0, b1, b2, b3;
-          const __half* vp = Vs + (kc * 16 + (mi & 1) * 8 + rr) * ARS + nd * 16 + (mi >> 1) * 8;
+          const __half* vp = Vs + (kc * 16 + (mi & 1) * 8 + rr) * RS + nd * 16 + (mi >> 1) * 8;
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((uint32_t)__cvta_generic_to_shared(vp)));
           uint32_t bb0[2] = {b0, b1}, bb1[2] = {b2, b3};
           mma_h16(o[2 * nd], pa[kc], bb0); mma_h16(o[2 * nd + 1], pa[kc], bb1);
@@ -1317,11 +1318,17 @@ __global__ void __launch_bounds__(32 * G * AWT) k_attn_prefill(PC pc) {
   float* O = ptr<float>(pc.a[5]);
   const uint32_t ra = r0 + g, rb = ra + 8;
 #pragma unroll
-  for (int j = 0; j < 16; j++) {
+  for (int j = 0; j < HD / 8; j++) {
     int d = j * 8 + tg * 2;
     const float2 fa = __half22float2(*(__half2*)&o[j][0]), fb = __half22float2(*(__half2*)&o[j][1]);
-    if (ra < T) *(float2*)(O + ((size_t)ra * NH + h) * 128 + d) = make_float2(fa.x / l[0], fa.y / l[0]);
-    if (rb < T) *(float2*)(O + ((size_t)rb * NH + h) * 128 + d) = make_float2(fb.x / l[1], fb.y / l[1]);
+    float2 ya = make_float2(fa.x / l[0], fa.y / l[0]), yb = make_float2(fb.x / l[1], fb.y / l[1]);
+    if constexpr (QS == 2 * HD) {  // gated (Qwen3.5): y / (1 + exp(-gate)), gate after the head's q in the q buffer
+      const float* Q = ptr<const float>(pc.a[0]);
+      if (ra < T) { const float* gt = Q + ((size_t)ra * NH + h) * QS + HD + d; ya.x /= 1.f + expf(-gt[0]); ya.y /= 1.f + expf(-gt[1]); }
+      if (rb < T) { const float* gt = Q + ((size_t)rb * NH + h) * QS + HD + d; yb.x /= 1.f + expf(-gt[0]); yb.y /= 1.f + expf(-gt[1]); }
+    }
+    if (ra < T) *(float2*)(O + ((size_t)ra * NH + h) * HD + d) = ya;
+    if (rb < T) *(float2*)(O + ((size_t)rb * NH + h) * HD + d) = yb;
   }
 }
 

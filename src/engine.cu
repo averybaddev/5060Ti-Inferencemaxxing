@@ -357,10 +357,17 @@ struct Engine {
 #define AP(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true> : (const void*)k_attn_prefill<GG, false>;
     if (!hybrid) { AP(1) AP(2) AP(3) AP(4) AP(8) }
 #undef AP
-    if (!hybrid) reg("attn_prefill", ap, 32 * G * AWT, attn_smem());  // head dim 128 only: Qwen3.5 prefills with decode attention
+    if (!hybrid) reg("attn_prefill", ap, 32 * G * AWT, attn_smem());
+    else {  // Qwen3.5 (head dim 256, gated): 32-key tiles, one 16-row group per block; prompt pieces > vmvh rows
+#define AP2(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true, 256, 512, 32, 1> : (const void*)k_attn_prefill<GG, false, 256, 512, 32, 1>;
+      AP2(1) AP2(2) AP2(4) AP2(6) AP2(8)
+#undef AP2
+      if (ap && !getenv("OURS_PF_DECATT")) { reg("attn_prefill", ap, 32 * G, attn_smem<256, 32>()); pfrows = 16; }
+    }
     reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 256); reg("quant_rows", (const void*)k_quant_rows, 256);
   }
   uint32_t attn_mc = 0, SMAX = SPLITS;  // split attention: max chunk, splits launched
+  uint32_t pfrows = 16 * AWT;  // prompt attention: query rows per block
 
   // ---- Prefill: the prompt in micro-batches of up to UB tokens, tensor-core GEMMs ----
   static constexpr uint32_t UB = 512, VMAX = 64, LOGROWS = 64;  // VMAX: attention rows per launch (partials buffer)
@@ -639,7 +646,7 @@ struct Engine {
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0) | cur_slot << 8; r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T);
-      if (hybrid || getenv("OURS_PF_DECATT")) {  // decode attention over VMAX-row chunks (Qwen3.5: head dim 256; else debugging)
+      if (!P.count("attn_prefill") || mvrows || getenv("OURS_PF_DECATT")) {  // decode attention over VMAX-row chunks (short Qwen3.5 pieces / verify; debugging)
         for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
           uint32_t rows = std::min(VMAX, T - c0);
           PC a{}; a.a[0] = PQ + (uint64_t)c0 * QF * 4; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart;
@@ -650,7 +657,7 @@ struct Engine {
         }
       } else {
         PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[4] = cur_slot; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = T;
-        dispatch("attn_prefill", NKV, a, (T + 16 * AWT - 1) / (16 * AWT));
+        dispatch("attn_prefill", NKV, a, (T + pfrows - 1) / pfrows);
       }
       quant_rows(PATT, 0, NH * HD, T); gemm(y.o, true, T, PX, D, ksplit);
       }
