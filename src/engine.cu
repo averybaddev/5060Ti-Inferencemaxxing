@@ -873,6 +873,7 @@ struct Sched {
     if (dec[s]) { dec[s] = 0; ndec--; }
     busy[s] = 0; nbusy--; lastuse[s] = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); cv.notify_all();
   }
+  void mark_decoding(uint32_t s) { std::lock_guard<std::mutex> lk(m); dec[s] = 1; }  // from inside s's job: excl counts it in ndec at the job's end
   void decoding(uint32_t s, bool on) { std::lock_guard<std::mutex> lk(m); if (dec[s] != on) { dec[s] = on; if (on) ndec++; else ndec--; } cv.notify_all(); }
   bool solo() { std::lock_guard<std::mutex> lk(m); return nbusy <= 1; }
   bool others_decoding(uint32_t s) { std::lock_guard<std::mutex> lk(m); for (uint32_t i = 0; i < e.NSLOT; i++) if (i != s && dec[i]) return true; return false; }
@@ -1041,7 +1042,9 @@ struct Generator {
         if (first) {
           first = false;
           e.release(slot, c0);  // pages past the reused prefix (an earlier, longer sequence) go back to the pool
-          e.reserve(slot, std::min(np + n + Engine::VT, e.maxctx));  // the whole window now if free pages allow (no eviction), else piece by piece below
+          // the window now if free pages allow (no eviction; at most one user's share, so a request without max_tokens does
+          // not take the whole pool), else piece by piece below
+          e.reserve(slot, std::min({np + n + Engine::VT, std::max(np + Engine::VT, e.maxctx / e.NSLOT), e.maxctx}));
           if (restore) e.load_state(ck);
         }
         while (c0 < np) {
@@ -1051,7 +1054,8 @@ struct Generator {
           const bool last = c0 + T >= np;
           if (!(room = S->reserve(slot, c0 + T))) return;
           double t1 = now(); e.cur_slot = slot; e.prefill(h.data() + c0, T, c0, last);
-          if (last) { if (sp) e.logits_now(); else tok = e.state[0]; }
+          if (last) { if (sp) e.logits_now(); else tok = e.state[0]; S->mark_decoding(slot); }  // decoding from here: in the job, so a
+                                                                                                 // job queued behind this one sees it
           c0 += T; kvn = c0;
           if (cp && c0 == cp) { e.save_state(ck); ckpos = cp; }
           if (c0 < np) S->yield(0.5 * (now() - t1));  // generating slots get a third of the GPU meanwhile
