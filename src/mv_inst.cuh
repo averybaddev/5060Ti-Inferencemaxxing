@@ -4,7 +4,7 @@
 #include <string>
 #include "kernels.cuh"
 #include "kern_table.cuh"
-#define KLIST X(1024) X(2048) X(2560) X(3072) X(3584) X(4096) X(8192) X(9216) X(9728) X(12288)
+#define KLIST X(1024) X(2048) X(2560) X(3072) X(3584) X(4096) X(5120) X(6144) X(8192) X(9216) X(9728) X(12288) X(17408)
 template <int MODE> static Kern mv_one(uint32_t K, uint32_t W) {
   Kern k{}; k.block = dim3(32 * W); k.wpb = W;
   if (W != 8) { fprintf(stderr, "only 8-warp matvecs are built\n"); exit(1); }

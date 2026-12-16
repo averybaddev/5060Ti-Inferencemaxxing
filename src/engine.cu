@@ -287,7 +287,7 @@ struct Engine {
     if (hybrid) {  // Qwen3.5: head dim 256, RoPE on 64 dims, q = [q | gate] per head
       reg("qk_rope", kv8 ? (const void*)k_qk_rope<256, 64, 512, true> : (const void*)k_qk_rope<256, 64, 512, false>, 256);
 #define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true, 256, 512> : (const void*)k_attn_split<GG, false, 256, 512>;
-      AS(1) AS(2) AS(4) AS(8)
+      AS(1) AS(2) AS(4) AS(6) AS(8)
 #undef AS
       reg("attn_merge", (const void*)k_attn_merge<256>, 256);
       reg("gdn_conv", (const void*)k_gdn_conv, 256); reg("gdn_step", (const void*)k_gdn_step, 256);
@@ -300,7 +300,7 @@ struct Engine {
 #undef AS
       reg("attn_merge", (const void*)k_attn_merge<128>, 128);
     }
-    if (!as) die("query heads per KV head must be 1, 2, 3, 4 or 8");
+    if (!as) die("query heads per KV head must be 1, 2, 3, 4 or 8 (6: Qwen3.5)");
     reg("attn_split", as, 256, (size_t)G * mc * 4); attn_mc = mc;
     const void* ap = nullptr;
 #define AP(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true> : (const void*)k_attn_prefill<GG, false>;
@@ -930,6 +930,38 @@ int main(int argc, char** argv) {
       for (int r = 0; r < 12; r++) { double t = now(); if (T == 1) e.feed(toks[np], np); else e.verify(&toks[np], T, np); ts.push_back(now() - t); }
       std::sort(ts.begin(), ts.end());
       printf("T=%u  %.2f ms\n", T, ts[ts.size() / 2] * 1e3);
+    }
+  } else if (cmd == "mvsynth") {  // ours mvsynth <model> <type> <mode>: DRAM-streaming GB/s of one matvec shape per K (weights: any bytes of the model)
+    const uint32_t ty = atoi(argv[3]); const int mode = atoi(argv[4]); e.quant(e.x, 0, 16384);
+    const double bpw = ty == GGML_Q1_0 ? 1.125 : ty == GGML_Q2_0 ? 2.25 : ty == GGML_Q6_K ? 6.5625 : ty == GGML_Q3_K ? 3.4375 : 4.5;
+    for (uint32_t K : {2048u, 4096u, 5120u, 6144u, 12288u, 17408u}) {
+      const uint32_t rows = (uint32_t)(0.9e9 * 8 / bpw / K / (mode == 2 ? 2 : 1)) / 64 * 64;
+      Mat m{ty, rows, K, (uint64_t)e.dw, (uint64_t)e.dw + (uint64_t)(e.used / 2), (uint64_t)e.dw + (uint64_t)(e.used * 3 / 4)}, m2 = m;
+      m2.a0 = (uint64_t)e.dw + (uint64_t)(e.used / 4);
+      e.P[Engine::key(ty, K, mode)] = mv_table(ty, mode, K, 8);
+      void* out; CK(cudaMalloc(&out, (size_t)rows * 4));
+      double best = 1e9;
+      for (int r = 0; r < 5; r++) {
+        CK(cudaStreamSynchronize(e.stream)); double t = now();
+        e.mv(m, mode, (uint64_t)out, mode == 2 ? &m2 : nullptr); CK(cudaStreamSynchronize(e.stream)); best = std::min(best, now() - t);
+      }
+      CK(cudaFree(out));
+      printf("K %5u rows %7u  %7.1f us  %6.1f GB/s\n", K, rows, best * 1e6, rows * (double)K * bpw / 8 * (mode == 2 ? 2 : 1) / best / 1e9);
+    }
+  } else if (cmd == "mvbench") {  // ours mvbench <model> <layer>: GB/s of each matvec of one layer (+ the LM head), back-to-back launches
+    const Layer& y = e.L[atoi(argv[3])]; e.quant(e.x, 0, std::max({e.D, e.F, e.VD, e.NH * e.HD}));
+    std::vector<std::pair<const char*, const Mat*>> ms = y.lin ? std::vector<std::pair<const char*, const Mat*>>{{"qkv", &y.qkv}, {"z", &y.z}, {"beta", &y.beta}, {"sout", &y.sout}}
+                                                               : std::vector<std::pair<const char*, const Mat*>>{{"q", &y.q}, {"k", &y.k}, {"o", &y.o}};
+    ms.push_back({"gate+up", &y.gate}); ms.push_back({"down", &y.down}); ms.push_back({"head", &e.head});
+    for (auto& [nm, m] : ms) {
+      const int mode = m == &y.gate ? 2 : (m == &y.down || m == &y.sout || m == &y.o) ? 1 : 0, N = 200;
+      for (int r = 0; r < 2; r++) {
+        CK(cudaStreamSynchronize(e.stream)); double t = now();
+        for (int i = 0; i < N; i++) e.mv(*m, mode, mode == 1 ? e.att : e.logits_a, mode == 2 ? &y.up : nullptr);
+        CK(cudaStreamSynchronize(e.stream)); double dt = (now() - t) / N;
+        const double bytes = (double)m->rows * m->K * (m->type == GGML_Q1_0 ? 1.125 : m->type == GGML_Q2_0 ? 2.25 : m->type == GGML_Q6_K ? 6.5625 : m->type == GGML_Q3_K ? 3.4375 : 4.5) / 8 * (mode == 2 ? 2 : 1);
+        if (r) printf("%-8s rows %6u K %5u  %7.1f us  %6.1f GB/s\n", nm, m->rows, m->K, dt * 1e6, bytes / dt / 1e9);
+      }
     }
   } else if (cmd == "bench") {
     uint32_t np = atoi(argv[3]), ng = atoi(argv[4]);

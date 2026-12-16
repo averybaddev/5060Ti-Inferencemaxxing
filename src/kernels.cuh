@@ -217,8 +217,10 @@ __device__ __forceinline__ float lowbit_dot(const uint4* w, uint16_t dd, int b, 
 __host__ __device__ constexpr int mv_rows(int ty, int K, int nm) {  // rows per warp: >= 64 units per warp, <= 24 loads per lane
   // low-bit rows are short: more rows per warp, so the block's copy of x (K bytes + scales) serves more weight bytes
   const bool low = ty == GGML_Q1_0 || ty == GGML_Q2_0;
-  int tu = K / 256 * mv_units(ty) * nm, r = 1;
-  while (r < (low ? 8 : 4) && r * tu < (low ? 16384 / (256 / mv_units(ty)) : 64)) r *= 2;  // low: >= 16K weights per warp (measured)
+  int tu = (ty == GGML_Q1_0 ? (K / 256 * mv_units(ty) + 31) / 32 * 32 : K / 256 * mv_units(ty)) * nm, r = 1;  // Q1_0: padded as in k_mv
+  // low: >= 256 units per warp; Q1_0 also >= 4 row-matrices (the block's copy of x then serves >= ~3x its bytes in weights; measured)
+  if (low) while (r < 8 && (r * tu < 256 || (ty == GGML_Q1_0 && r * nm < 4))) r *= 2;
+  else while (r < 4 && r * tu < 64) r *= 2;
   while (r > 1 && (r * tu + 31) / 32 * mv_loads(ty) > 24) r /= 2;
   return r;
 }
@@ -226,7 +228,10 @@ __host__ __device__ constexpr int mv_rows(int ty, int K, int nm) {  // rows per 
 template <int TY, int MODE, int K, int MV_WARPS>
 __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE == 2 ? 2 : 1, LD = mv_loads(TY);
-  constexpr int R = mv_rows(TY, K, NM), NT = NM * R * TU, IT = (NT + 31) / 32;
+  // TP (Q1_0): a row's units padded to whole warps, so a lane holds the same units of every row and its x loads are
+  // shared by all of them (at K = 5120 / 6144 / 17408 lanes straddled rows: x re-read per row, half speed)
+  constexpr bool PAD = TY == GGML_Q1_0;  // Q2_0 measured slower this way (Ternary-Bonsai-8B -1.3%)
+  constexpr int TP = PAD ? (TU + 31) / 32 * 32 : TU, R = mv_rows(TY, K, NM), NT = NM * R * TP, IT = (NT + 31) / 32;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const uint32_t rows = pc.u0, rg = blockIdx.x * MV_WARPS + warp;
   pdl_trigger();
@@ -234,8 +239,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   uint4 w[IT][LD]; uint16_t dd[IT];
 #pragma unroll
   for (int i = 0; i < IT; i++) {
-    int t = lane + 32 * i; if (t >= NT || !active) continue;
-    int m = t / (R * TU), r = (t / TU) % R, u = t % TU;
+    int t = lane + 32 * i, m = t / (R * TP), r = (t / TP) % R, u = t % TP; if (t >= NT || u >= TU || !active) continue;
     size_t blk = (size_t)min(rg * R + r, rows - 1) * NB + u / U;
     if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], min(rg * R + r, rows - 1), NB, u); continue; }
     if (TY == GGML_Q4_K) {
@@ -261,10 +265,17 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   float acc[NM * R];
 #pragma unroll
   for (int a = 0; a < NM * R; a++) acc[a] = 0;
+  if constexpr (PAD) {  // unit slot j outside, rows inside: the x loads of a slot are shared by all NM * R rows
+#pragma unroll
+    for (int j = 0; j < TP / 32; j++) {
+      const int u = lane + 32 * j; if (u >= TU) continue;
+#pragma unroll
+      for (int a = 0; a < NM * R; a++) acc[a] += lowbit_dot<TY>(w[a * (TP / 32) + j], dd[a * (TP / 32) + j], u / U, u % U, x8, xd, xs);
+    }
+  } else
 #pragma unroll
   for (int i = 0; i < IT; i++) {
-    int t = lane + 32 * i; if (t >= NT) continue;
-    int m = t / (R * TU), r = (t / TU) % R, u = t % TU, b = u / U, ui = u % U;
+    int t = lane + 32 * i, m = t / (R * TP), r = (t / TP) % R, u = t % TP, b = u / U, ui = u % U; if (t >= NT || u >= TU) continue;
     float v;
     if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) v = lowbit_dot<TY>(w[i], dd[i], b, ui, x8, xd, xs);
     else if (TY == GGML_Q4_K) {
