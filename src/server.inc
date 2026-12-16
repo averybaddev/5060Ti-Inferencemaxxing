@@ -300,6 +300,7 @@ static int serve(Engine& e, int argc, char** argv) {
     bool reuse = true, ignore_eos = false;
     try { reuse = body.value("cache_prompt", true); ignore_eos = body.value("ignore_eos", false); } catch (...) { return fail(400, "cache_prompt / ignore_eos must be booleans"); }
     bool stream = body.value("stream", false), usage_chunk = stream && body.value("stream_options", json::object()).value("include_usage", false);
+    const bool tpt = stream && body.value("timings_per_token", false), progress = stream && body.value("return_progress", false);
     std::string id = (chat ? "chatcmpl-" : "cmpl-") + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     long created = time(nullptr);
 
@@ -307,9 +308,27 @@ static int serve(Engine& e, int argc, char** argv) {
     // message (chat: content / reasoning_content / tool_calls parsed by the chat session, as llama-server does).
     // The stream provider runs after this handler returns: request state is copied, only server-lifetime objects are referenced.
     // cancel: true once the client is gone (checked before each prompt piece). st.oom / st.cancelled: fin is not set.
+    auto usage = [=](const Generator::Stats& st) {
+      return json{{"prompt_tokens", prompt.size()}, {"completion_tokens", st.made}, {"total_tokens", prompt.size() + st.made},
+                  {"prompt_tokens_details", {{"cached_tokens", st.cached}}}};
+    };
+    auto timings = [=](const Generator::Stats& st) {  // llama-server's fields (decode rate: tokens after the first)
+      const double pn = prompt.size() - st.cached, pms = st.prefill_s * 1e3, dms = st.decode_s * 1e3;
+      return json{{"cache_n", st.cached}, {"prompt_n", (int64_t)pn}, {"prompt_ms", pms}, {"prompt_per_token_ms", pn > 0 ? pms / pn : 0.0},
+                  {"prompt_per_second", pms > 0 ? pn * 1e3 / pms : 0.0}, {"predicted_n", st.made}, {"predicted_ms", dms},
+                  {"predicted_per_token_ms", st.made ? dms / st.made : 0.0}, {"predicted_per_second", st.made > 1 ? (st.made - 1) / st.decode_s : 0.0},
+                  {"draft_n", st.drafted}, {"draft_n_accepted", st.accepted}};
+    };
+    // live (llama-server's timings_per_token / return_progress, which the site sends): every content piece carries the
+    // running timings (as "__timings", moved to the chunk's top level by chunk()); side gets prompt_progress chunks
     auto run = [=, &S, &gens, &vocab](const std::function<bool(const json&)>& out0, json& fin, std::string& finish, Generator::Stats& st,
-                                      const std::function<bool()>* cancel) {
+                                      const std::function<bool()>* cancel, bool live = false, const std::function<bool(const json&)>* side = nullptr) {
       common_chat_msg prev; prev.role = "assistant"; std::string all; bool ok2 = true; std::vector<std::string> ids;  // tool call ids by index
+      Generator* cur = nullptr;  // this request's generator, once it has a slot
+      auto out1 = [&](json d) {
+        if (live && cur) { Generator::Stats s = cur->live; s.decode_s = cur->dt0 ? now() - cur->dt0 : 0; d["__timings"] = timings(s); }
+        return out0(d);
+      };
       auto gen_id = [] {  // as llama-server: 32 random alphanumerics for a tool call the model gave no id
         static const char* a = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; std::mt19937 g(std::random_device{}());
         std::string r(32, ' '); for (auto& c : r) c = a[g() % 62]; return r;
@@ -330,12 +349,12 @@ static int serve(Engine& e, int argc, char** argv) {
             if (!fn.empty()) tc["function"] = fn;
             delta["tool_calls"] = json::array({tc});
           }
-          if (!delta.empty() && !out0(delta)) ok2 = false;
+          if (!delta.empty() && !out1(delta)) ok2 = false;
         }
         prev = now;
       };
       auto out = [&](const common_chat_input& d) {  // text with each piece's token id at its first byte (the parser matches tokens)
-        if (!sess) { all += d.text; return out0(json{{"content", d.text}}); }
+        if (!sess) { all += d.text; return out1(json{{"content", d.text}}); }
         if (!d.empty()) deltas(sess->feed(d));
         return ok2;
       };
@@ -358,7 +377,12 @@ static int serve(Engine& e, int argc, char** argv) {
       Sampler smp(temp, top_p, top_k_u, seed, min_p);
       {
         struct SlotGuard { Sched& S; uint32_t s; ~SlotGuard() { S.release(s); } } g{S, S.acquire(prompt)};  // waits for a free slot
-        st = gens[g.s]->generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr, reuse, cancel);
+        cur = gens[g.s].get(); uint32_t shown = UINT32_MAX;
+        const std::function<void()> poll = [&] {  // "Reading... N%": how much of the prompt is processed, about 10 times a second
+          const uint32_t d = cur->pdone; if (d == shown || !side) return; shown = d;
+          (*side)(json{{"prompt_progress", {{"total", prompt.size()}, {"cache", cur->live.cached}, {"processed", d}, {"time_ms", (int64_t)((now() - cur->pt0) * 1e3)}}}});
+        };
+        st = cur->generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr, reuse, cancel, side ? &poll : nullptr);
       }
       if (eerr) std::rethrow_exception(eerr);
       if (st.oom || st.cancelled) return;
@@ -372,17 +396,6 @@ static int serve(Engine& e, int argc, char** argv) {
       fin = json::parse(last.to_json_oaicompat().dump());
       if (!last.tool_calls.empty() && finish == "stop") finish = "tool_calls";
     };
-    auto usage = [=](const Generator::Stats& st) {
-      return json{{"prompt_tokens", prompt.size()}, {"completion_tokens", st.made}, {"total_tokens", prompt.size() + st.made},
-                  {"prompt_tokens_details", {{"cached_tokens", st.cached}}}};
-    };
-    auto timings = [=](const Generator::Stats& st) {  // llama-server's fields (decode rate: tokens after the first)
-      const double pn = prompt.size() - st.cached, pms = st.prefill_s * 1e3, dms = st.decode_s * 1e3;
-      return json{{"cache_n", st.cached}, {"prompt_n", (int64_t)pn}, {"prompt_ms", pms}, {"prompt_per_token_ms", pn > 0 ? pms / pn : 0.0},
-                  {"prompt_per_second", pms > 0 ? pn * 1e3 / pms : 0.0}, {"predicted_n", st.made}, {"predicted_ms", dms},
-                  {"predicted_per_token_ms", st.made ? dms / st.made : 0.0}, {"predicted_per_second", st.made > 1 ? (st.made - 1) / st.decode_s : 0.0},
-                  {"draft_n", st.drafted}, {"draft_n_accepted", st.accepted}};
-    };
     auto native_final = [=](const json& fin, const Generator::Stats& st, const std::string& content) {  // llama-server /completion
       return json{{"index", 0}, {"content", content}, {"tokens", json::array()}, {"id_slot", 0}, {"stop", true}, {"model", alias},
                   {"tokens_predicted", st.made}, {"tokens_evaluated", prompt.size()}, {"tokens_cached", st.cached},
@@ -390,8 +403,9 @@ static int serve(Engine& e, int argc, char** argv) {
                   {"has_new_line", content.find('\n') != std::string::npos}, {"truncated", false},
                   {"stop_type", fin.value("stop_type", "limit")}, {"stopping_word", fin.value("stopping_word", "")}, {"timings", timings(st)}};
     };
-    auto chunk = [=](const json& delta, const json& fin) {
+    auto chunk = [=](json delta, const json& fin) {
       json c = {{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", alias}};
+      if (delta.contains("__timings")) { c["timings"] = delta["__timings"]; delta.erase("__timings"); }
       c["choices"] = json::array({chat ? json{{"index", 0}, {"delta", delta}, {"finish_reason", fin}}
                                        : json{{"index", 0}, {"text", delta.value("content", "")}, {"finish_reason", fin}}});
       return "data: " + c.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
@@ -411,7 +425,9 @@ static int serve(Engine& e, int argc, char** argv) {
       res.set_chunked_content_provider("text/event-stream", [=](size_t, httplib::DataSink& sink) {
         auto send = [&](const json& j) { std::string s2 = "data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"; return sink.write(s2.data(), s2.size()); };
         json fin; std::string finish; Generator::Stats st; const std::function<bool()> gone = [&] { return !sink.is_writable(); };
-        try { run([&](const json& d) { return send(json{{"index", 0}, {"content", d.value("content", "")}, {"tokens", json::array()}, {"stop", false}, {"id_slot", 0}}); }, fin, finish, st, &gone); }
+        const std::function<bool(const json&)> side = [&](const json& j) { return send(j); };
+        try { run([&](const json& d) { json c = {{"index", 0}, {"content", d.value("content", "")}, {"tokens", json::array()}, {"stop", false}, {"id_slot", 0}};
+                                       if (d.contains("__timings")) c["timings"] = d["__timings"]; return send(c); }, fin, finish, st, &gone, tpt, progress ? &side : nullptr); }
         catch (const std::exception& ex) { send(json{{"error", {{"code", 500}, {"message", ex.what()}, {"type", "server_error"}}}}); sink.done(); return true; }
         if (st.oom) send(json::parse(ctx_full));
         if (st.oom || st.cancelled) { sink.done(); return true; }
@@ -437,7 +453,11 @@ static int serve(Engine& e, int argc, char** argv) {
       if (chat && !send(chunk({{"role", "assistant"}, {"content", ""}}, nullptr))) { sink.done(); return true; }
       json fin; std::string finish; Generator::Stats st; const std::function<bool()> gone = [&] { return !sink.is_writable(); };
       // a throw here (e.g. the chat parser on output cut mid tool call) would only drop the connection: an error event instead
-      try { run([&](const json& d) { return send(chunk(d, nullptr)); }, fin, finish, st, &gone); }
+      const std::function<bool(const json&)> side = [&](const json& j) {
+        json c = {{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", alias}, {"choices", json::array()}};
+        c.update(j); return send("data: " + c.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n");
+      };
+      try { run([&](const json& d) { return send(chunk(d, nullptr)); }, fin, finish, st, &gone, tpt, progress ? &side : nullptr); }
       catch (const std::exception& ex) {
         send("data: " + json{{"error", {{"code", 500}, {"message", ex.what()}, {"type", "server_error"}}}}.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n");
         sink.done(); return true;
