@@ -396,7 +396,8 @@ struct Engine {
   uint32_t ksplit = getenv("OURS_KSPLIT") ? atoi(getenv("OURS_KSPLIT")) : 3;
   // split: K is cut in `split` parts (v2 kernels, add only); the parts beyond the first go to PG for the next quant_rows
   // in = 0: the input is PQ8 / PD8 / PS32 (k_quant_rows); else a glu() output (x8 [UB][K], xd, x32 after it)
-  uint32_t mvrows = 0;  // Qwen3.5 verify passes of <= mvrows tokens: batched matvecs (one weight read per 8 tokens) instead of GEMMs
+  uint32_t mvrows = 0;  // Qwen3.5 passes of <= mvrows tokens: batched matvecs (one weight read per 8 tokens) instead of GEMMs
+  const uint32_t vmvh = getenv("OURS_VMVH") ? atoi(getenv("OURS_VMVH")) : 16;  // measured on Bonsai-27B: <= 16 batched matvecs, more GEMMs
   void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo, uint32_t split = 1, uint64_t in = 0) {
     if (T <= mvrows && !in && ldo == m.rows) { mvb(m, add ? 1 : 0, T, out); return; }
     if (!P.count(gk(m, add))) {  // shortcut: formats without a prefill GEMM use batched matvecs (8 tokens per weight pass); slow
@@ -433,7 +434,6 @@ struct Engine {
     if (!vout) { CK(cudaHostAlloc(&vout, VT * 4, cudaHostAllocMapped)); uint32_t* d; CK(cudaHostGetDevicePointer(&d, vout, 0)); vout_a = (uint64_t)d; }
     // up to vmv tokens: batched matvecs (each extra token costs ~1.3 ms on Qwen3-4B), more: the tensor-core prefill path (~12.5 ms)
     static const uint32_t vmv = getenv("OURS_VMV") ? atoi(getenv("OURS_VMV")) : 4;
-    static const uint32_t vmvh = getenv("OURS_VMVH") ? atoi(getenv("OURS_VMVH")) : 16;  // measured on Bonsai-27B: <= 16 batched matvecs, more GEMMs
     if (T > vmv || hybrid) {
       mvrows = hybrid && T <= vmvh ? T : 0;
       prefill_ub(toks, T, pos, false, hybrid); quant_rows(PX, out_norm, D, T); gemm(head, false, T, PLOG, NV); mvrows = 0;
@@ -561,7 +561,10 @@ struct Engine {
   }
   void prefill(const int32_t* toks, uint32_t n, uint32_t p0, bool last = true) {
     pf_init();
-    for (uint32_t c = 0; c < n; c += UB) prefill_ub(toks + c, std::min(UB, n - c), p0 + c, last && c + UB >= n);
+    for (uint32_t c = 0; c < n; c += UB) {
+      const uint32_t T = std::min(UB, n - c); mvrows = hybrid && T <= vmvh ? T : 0;  // short pieces (a chat turn's tail)
+      prefill_ub(toks + c, T, p0 + c, last && c + UB >= n); mvrows = 0;
+    }
     CK(cudaStreamSynchronize(stream));
   }
   // Logits of rows r0 .. r0+n-1 (n <= LOGROWS) of the last micro-batch, into host memory: [n][NV].
@@ -645,6 +648,9 @@ struct Engine {
     for (uint32_t i = 0; i < n; i++) if (trace) issue(rb_); else CK(cudaGraphLaunch(gexec, stream));
     CK(cudaStreamSynchronize(stream));
   }
+  // Qwen3.5 prompt-cache checkpoints: the DeltaNet states (recurrence + conv) to / from pinned host memory (~150 MB, ~6 ms)
+  void save_state(uint8_t* host) { CK(cudaMemcpyAsync(host, ssm, ssm_bytes, cudaMemcpyDeviceToHost, stream)); CK(cudaMemcpyAsync(host + ssm_bytes, convst, conv_bytes, cudaMemcpyDeviceToHost, stream)); CK(cudaStreamSynchronize(stream)); }
+  void load_state(const uint8_t* host) { CK(cudaMemcpyAsync(ssm, host, ssm_bytes, cudaMemcpyHostToDevice, stream)); CK(cudaMemcpyAsync(convst, host + ssm_bytes, conv_bytes, cudaMemcpyHostToDevice, stream)); }
   void feed(uint32_t token, uint32_t pos) {  // sets token and position on the GPU, then one decode step
     if (hybrid && pos == 0) { CK(cudaMemsetAsync(ssm, 0, ssm_bytes, stream)); CK(cudaMemsetAsync(convst, 0, conv_bytes, stream)); }  // a new sequence
     state[0] = token; state[1] = pos; state[2 + pos] = token;
@@ -694,11 +700,17 @@ struct Generator {
   Engine& e; Engine* dm = nullptr; uint32_t spec, kmax, nmin, nmax = 4;
   std::vector<int32_t> h;  // tokens; KV of positions < kvn is valid
   uint32_t kvn = 0, dpos = 0;  // dpos: draft model's valid KV positions
+  // Qwen3.5: the recurrent state exists only for the whole history, so a prompt that matches it only up to c (a chat's next
+  // turn: the template renders the last prompt's generation header differently) would start over. Each prefill saves the
+  // state CKBACK tokens before the prompt's end; the next prompt restores it when it matches at least that far.
+  static constexpr uint32_t CKBACK = 16;
+  uint8_t* ck = nullptr; uint32_t ckpos = 0;  // ckpos 0: no checkpoint
   bool lazy_draft = false;  // server: the draft model catches up on its first draft, after the first token is out
   double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VT + 1] = {0}, dcost = 0;
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
 
   Generator(Engine& en, uint32_t sp, const char* draft_model) : e(en), spec(sp) {
+    if (e.hybrid) CK(cudaHostAlloc(&ck, e.ssm_bytes + e.conv_bytes, 0));  // pinning ~150 MB takes ~0.1 s: once, at start
     kmax = std::min<uint32_t>(getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : Engine::VT - 1, Engine::VT - 1);
     nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2;
     if (spec >= 2) {
@@ -762,11 +774,19 @@ struct Generator {
     Stats st; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VT > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
-    if (e.hybrid && c < kvn) c = 0;  // the recurrent state only exists for the whole history: reuse only if all of it matches
+    if (getenv("OURS_CACHEDBG")) fprintf(stderr, "cache: prompt %u, history %zu, kv %u, common %u\n", np, h.size(), kvn, c);
+    if (e.hybrid && c < kvn) {  // the state is past c: back to the checkpoint if the prompt still matches there, else start over
+      if (ckpos && ckpos <= c) { e.load_state(ck); c = ckpos; } else c = 0;
+    }
     st.cached = c; h.assign(prompt.begin(), prompt.end());
     // Qwen3.5: calibration's decode step writes the recurrent state, so it runs first, at position 0 (the prefill then starts over)
     if (spec && !cost[1] && e.hybrid) { calibrate(prompt[0], 0); c = 0; st.cached = 0; }
-    double tp = now(); e.prefill(h.data() + c, np - c, c);
+    double tp = now();
+    const uint32_t cp = np > CKBACK ? np - CKBACK : 0;
+    if (e.hybrid && cp > c && !getenv("OURS_NOCK")) {  // prefill up to the checkpoint, save it, then the rest
+      e.prefill(h.data() + c, cp - c, c, false); e.save_state(ck); ckpos = cp; c = cp;
+    }
+    e.prefill(h.data() + c, np - c, c);
     if (dm) { dpos = std::min(dpos, c); if (!lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; } }
     st.prefill_s = now() - tp;
     auto draw = [&](const float* lo) { sp->dist(lo, e.NV); return sp->draw(); };
