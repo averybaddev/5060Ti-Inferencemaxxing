@@ -87,3 +87,6 @@ matvec), `OURS_PF_DECATT=1` (old Qwen3.5 prompt attention), `OURS_DEBUG_PROMPT=1
 
 ## Prototypes
 `proto/q4k_mv.cu` (Q4_K matvec with PDL), `proto/bandwidth.cu` (memory read peak).
+
+## License
+MIT, see [`LICENSE`](LICENSE). Use it freely; keep the copyright notice.
