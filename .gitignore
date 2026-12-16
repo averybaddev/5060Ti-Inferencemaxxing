@@ -3,3 +3,4 @@ build/
 *.sqlite
 proto/q4k_mv
 proto/bandwidth
+build2/

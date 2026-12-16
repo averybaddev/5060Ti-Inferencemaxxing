@@ -12,6 +12,12 @@ constexpr uint32_t GGML_F32 = 0, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q6_K = 14,
 template <class T> __device__ __forceinline__ T* ptr(uint64_t a) { return reinterpret_cast<T*>(a); }
 __device__ __forceinline__ void pdl_trigger() { cudaTriggerProgrammaticLaunchCompletion(); }
 __device__ __forceinline__ void pdl_wait() { cudaGridDependencySynchronize(); }
+// ---- KV pages (server --parallel): the cache is a pool of 256-position pages; slot s's position p lives in cell
+// (pt[s][p >> 8] << 8) | (p & 255) of the pool. Page tables / multi-pass row table: set by engine.cu (static: per TU).
+static __constant__ const uint32_t* c_pt;    // [slot][c_npmax] page ids
+static __constant__ uint32_t c_npmax;
+static __constant__ const uint32_t* c_rt;    // multi pass rows: token, pos, slot
+__device__ __forceinline__ uint32_t kvcell(uint32_t s, uint32_t p) { return (c_pt[s * c_npmax + (p >> 8)] << 8) | (p & 255); }
 __device__ __forceinline__ float warp_sum(float v) { for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o); return v; }
 __device__ __forceinline__ float warp_max(float v) { for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); return v; }
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
@@ -41,7 +47,7 @@ __global__ void __launch_bounds__(256) k_embed(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t D = pc.u2, y = blockIdx.x;
   const uint32_t* st = ptr<uint32_t>(pc.a[7]);
-  const uint32_t row = pc.u0 == 1 ? st[2 + st[1] + y] : st[0];
+  const uint32_t row = pc.u0 == 2 ? c_rt[3 * y] : pc.u0 == 1 ? st[2 + st[1] + y] : st[0];  // 2: multi-pass row table
   float* X = ptr<float>(pc.a[3]) + (size_t)D * y;
   const uint8_t* Q = ptr<uint8_t>(pc.a[0]); const uint8_t* S = ptr<uint8_t>(pc.a[1]);
   for (uint32_t e = threadIdx.x; e < D; e += 256) {
@@ -522,11 +528,12 @@ template <int HD, int NROT, int QS, bool KV8>
 __global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
   pdl_trigger(); pdl_wait();
   __shared__ float t[HD], red[HD / 32];
-  const uint32_t h = blockIdx.x, d = threadIdx.x, tr = blockIdx.y, NH = pc.u1, NKV = pc.u2, ctx = pc.u0;
-  const uint32_t pos = ptr<uint32_t>(pc.a[7])[1] + tr;
+  const uint32_t h = blockIdx.x, d = threadIdx.x, tr = blockIdx.y, NH = pc.u1, NKV = pc.u2, ctx = pc.u0;  // ctx: pool cells
+  const bool multi = pc.u3 & 4;  // u3 bit 2: rows of different sequences (row table); else slot u3 >> 8, positions state[1] + row
+  const uint32_t pos = multi ? c_rt[3 * tr + 1] : ptr<uint32_t>(pc.a[7])[1] + tr, cl = kvcell(multi ? c_rt[3 * tr + 2] : (pc.u3 >> 8) & 0xFF, pos);
   if (h >= NH + NKV) {
     uint32_t kv = h - NH - NKV;
-    kvstore<HD, KV8>(pc.a[6], ctx, NKV, (size_t)kv * ctx + pos, d, ptr<float>(pc.a[2])[(tr * NKV + kv) * HD + d]);
+    kvstore<HD, KV8>(pc.a[6], ctx, NKV, (size_t)kv * ctx + cl, d, ptr<float>(pc.a[2])[(tr * NKV + kv) * HD + d]);
     return;
   }
   const bool isq = h < NH;
@@ -549,7 +556,7 @@ __global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
   float c = cosf(ang) * pc.f1, s = sinf(ang) * pc.f1, o = t[partner];
   float y = d >= NROT ? x : lo ? x * c - o * s : o * s + x * c;
   if (isq) src[idx] = y;
-  else kvstore<HD, KV8>(pc.a[5], ctx, NKV, (size_t)(h - NH) * ctx + pos, d, y);
+  else kvstore<HD, KV8>(pc.a[5], ctx, NKV, (size_t)(h - NH) * ctx + cl, d, y);
 }
 
 // ---- flash-decoding attention, part 1 (head dim 128, f16 KV) ----
@@ -579,18 +586,20 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   constexpr int LP = HD / 8, PP = 256 / LP;  // lanes per position (8 dims each), positions in flight
   extern __shared__ float sc[];  // [G][u3]
   __shared__ float4 qv[G][HD / 4];
-  const uint32_t NH = pc.u1, NKV = pc.u2, ctx = pc.u0, MC = pc.u3, tid = threadIdx.x;
-  const uint32_t kvh = blockIdx.x % NKV, split = blockIdx.x / NKV, t = blockIdx.y;
-  const uint32_t n = ptr<uint32_t>(pc.a[7])[1] + (uint32_t)pc.a[8] + t + 1, chunk = max((n + SPLITS - 1) / SPLITS, MINCH), p0 = split * chunk, p1 = min(n, p0 + chunk);
+  // u3: max chunk (low 16 bits), slot (bits 16..23), bit 31: rows of different sequences (row table: position, slot)
+  const uint32_t NH = pc.u1, NKV = pc.u2, ctx = pc.u0, MC = pc.u3 & 0xFFFF, tid = threadIdx.x;
+  const uint32_t kvh = blockIdx.x % NKV, split = blockIdx.x / NKV, t = blockIdx.y; const bool multi = pc.u3 >> 31;
+  const uint32_t sl = multi ? c_rt[3 * t + 2] : (pc.u3 >> 16) & 0xFF;
+  const uint32_t n = (multi ? c_rt[3 * t + 1] : ptr<uint32_t>(pc.a[7])[1] + (uint32_t)pc.a[8] + t) + 1, chunk = min(max((n + SPLITS - 1) / SPLITS, MINCH), MC), p0 = split * chunk, p1 = min(n, p0 + chunk);
   float* O = ptr<float>(pc.a[3]); float* ML = ptr<float>(pc.a[4]);
-  const uint32_t hbase = (t * SPLITS + split) * NH + kvh * G;
+  const uint32_t S = gridDim.x / NKV, hbase = (t * S + split) * NH + kvh * G;  // S splits (16, more for long sequences)
   if (p0 >= p1) { if (tid < G) { ML[(hbase + tid) * 2] = -1e30f; ML[(hbase + tid) * 2 + 1] = 0; } return; }
   for (uint32_t i = tid; i < G * HD / 4; i += 256) qv[i / (HD / 4)][i % (HD / 4)] = ptr<const float4>(pc.a[0])[((size_t)t * NH + kvh * G + i / (HD / 4)) * (QS / 4) + i % (HD / 4)];
   __syncthreads();
   const uint32_t g = tid / LP, l = tid % LP;
   for (uint32_t pb = p0; pb < p1; pb += PP) {  // LP lanes per position, 8 dims each; whole warps iterate (shuffles below)
     const uint32_t p = pb + g; const bool ok = p < p1;
-    float kf[8], ks = 0; if (ok) kv8dims<KV8, HD>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + p, l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
+    float kf[8], ks = 0; if (ok) kv8dims<KV8, HD>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + kvcell(sl, p), l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
     float s[G];
 #pragma unroll
     for (int hh = 0; hh < G; hh++) {
@@ -618,7 +627,7 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
 #pragma unroll
   for (int hh = 0; hh < G; hh++) for (int e = 0; e < 8; e++) o[hh][e] = 0;
   for (uint32_t p = p0 + r; p < p1; p += PP) {
-    float vf[8], vs; kv8dims<KV8, HD>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + p, c, vf, vs);
+    float vf[8], vs; kv8dims<KV8, HD>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + kvcell(sl, p), c, vf, vs);
 #pragma unroll
     for (int hh = 0; hh < G; hh++) { float wgt = sc[hh * MC + p - p0] * vs; for (int e = 0; e < 8; e++) o[hh][e] += wgt * vf[e]; }
   }
@@ -638,11 +647,12 @@ __global__ void __launch_bounds__(HD) k_attn_merge(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t t = blockIdx.y, h = blockIdx.x, d = threadIdx.x, NH = pc.u1;
   const float* O = ptr<float>(pc.a[3]); const float* ML = ptr<float>(pc.a[4]);
-  float gm = -1e30f; for (uint32_t s = 0; s < SPLITS; s++) gm = fmaxf(gm, ML[((t * SPLITS + s) * NH + h) * 2]);
+  const uint32_t S = pc.u3;  // splits
+  float gm = -1e30f; for (uint32_t s = 0; s < S; s++) gm = fmaxf(gm, ML[((t * S + s) * NH + h) * 2]);
   float num = 0, den = 0;
-  for (uint32_t s = 0; s < SPLITS; s++) {
-    float m = ML[((t * SPLITS + s) * NH + h) * 2]; if (m <= -1e29f) continue;
-    float wgt = expf(m - gm); num += wgt * O[((size_t)(t * SPLITS + s) * NH + h) * HD + d]; den += wgt * ML[((t * SPLITS + s) * NH + h) * 2 + 1];
+  for (uint32_t s = 0; s < S; s++) {
+    float m = ML[((t * S + s) * NH + h) * 2]; if (m <= -1e29f) continue;
+    float wgt = expf(m - gm); num += wgt * O[((size_t)(t * S + s) * NH + h) * HD + d]; den += wgt * ML[((t * S + s) * NH + h) * 2 + 1];
   }
   float y = num / den; const size_t i = ((size_t)t * NH + h) * HD + d;
   if (pc.a[6]) y /= 1.f + expf(-ptr<const float>(pc.a[6])[((size_t)t * NH + h) * 2 * HD + HD + d]);  // gated (Qwen3.5): q buffer [q | gate]
@@ -653,10 +663,14 @@ __global__ void __launch_bounds__(HD) k_attn_merge(PC pc) {
 // ---- Gated DeltaNet (Qwen3.5 linear attention) ----
 // Step 1: causal depthwise conv (4 taps) + SiLU per channel over T tokens. a0 in [T][C], a1 taps [C][4] (tap 0 = oldest),
 // a2 state [C][3] (last 3 inputs, oldest first), a3 out [T][C]; u0 C, u1 T, u2 = 1: leave the state (verify pass).
+template <bool MULTI>  // MULTI: compile-time, so the plain form compiles exactly as before (bit-identical results)
 static __global__ void __launch_bounds__(256) k_gdn_conv(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t c = blockIdx.x * 256 + threadIdx.x, C = pc.u0; if (c >= C) return;
   const float* X = ptr<const float>(pc.a[0]); const float4 w = ptr<const float4>(pc.a[1])[c]; float* S = ptr<float>(pc.a[2]); float* O = ptr<float>(pc.a[3]);
+  if constexpr (MULTI) {  // multi pass: block y = row y of its own sequence (one token), state of slot rt[y] (a4: bytes per slot)
+    const uint32_t y = blockIdx.y; X += (size_t)y * C; O += (size_t)y * C; S = ptr<float>(pc.a[2] + (uint64_t)c_rt[3 * y + 2] * pc.a[4]);
+  }
   float s0 = S[c * 3], s1 = S[c * 3 + 1], s2 = S[c * 3 + 2];
   for (uint32_t t = 0; t < pc.u1; t++) {
     const float x = X[(size_t)t * C + c], y = w.x * s0 + w.y * s1 + w.z * s2 + w.w * x;
@@ -671,6 +685,7 @@ static __global__ void __launch_bounds__(256) k_gdn_conv(PC pc) {
 // a0 conv out [T][C] (q of key head kh at kh*128, k at 128 NKH + kh*128, v at 256 NKH + h*128), a1 beta_raw [T][NVH]
 // (alpha_raw at a1 + u2 floats), a2 [dt_bias NVH | A NVH | norm w 128], a3 z [T][128 NVH], a4 state, a5 out [T][128 NVH].
 // u0 T, u1 NKH, u3 = 1: leave the state (verify pass), f0 eps. Value head h reads key head h % NKH (as ggml does).
+template <bool MULTI>
 static __global__ void __launch_bounds__(256) k_gdn_step(PC pc) {
   pdl_trigger(); pdl_wait();
   __shared__ float qs[128], ks[128], red[8], part[2][128];
@@ -678,12 +693,14 @@ static __global__ void __launch_bounds__(256) k_gdn_step(PC pc) {
   const uint32_t h = blockIdx.x, tid = threadIdx.x, j = tid & 127, hf = tid >> 7, kh = h % NKH, w = tid >> 5, lane = tid & 31;
   const float* X = ptr<const float>(pc.a[0]); const float* BA = ptr<const float>(pc.a[1]); const float* P = ptr<const float>(pc.a[2]);
   const float* Z = ptr<const float>(pc.a[3]); float* St = ptr<float>(pc.a[4]); float* O = ptr<float>(pc.a[5]);
+  uint32_t t0 = 0, t1 = pc.u0;
+  if constexpr (MULTI) { t0 = blockIdx.y; t1 = t0 + 1; St = ptr<float>(pc.a[4] + (uint64_t)c_rt[3 * t0 + 2] * pc.a[6]); }  // multi pass: row y, its slot's state (a6: bytes per slot)
   float s[64];
   const size_t sb = ((size_t)h * 128 + hf * 64) * 128 + j;
 #pragma unroll
   for (int m = 0; m < 64; m++) s[m] = St[sb + m * 128];
   const float dt = P[h], A = P[NVH + h], nw = P[2 * NVH + j];
-  for (uint32_t t = 0; t < pc.u0; t++) {
+  for (uint32_t t = t0; t < t1; t++) {
     float xv = X[(size_t)t * C + hf * KD + kh * 128 + j];  // half 0: q, half 1: k
     float ss = warp_sum(xv * xv); if (lane == 0) red[w] = ss;
     __syncthreads();
@@ -1186,7 +1203,7 @@ __global__ void __launch_bounds__(32 * G * AWT) k_attn_prefill(PC pc) {
   extern __shared__ __align__(16) uint8_t asm_[];
   constexpr int NT = 32 * G * AWT;
   const uint32_t NH = pc.u1, NKV = pc.u2, T = pc.u3, ctx = pc.u0, kvh = blockIdx.x, t0 = (gridDim.y - 1 - blockIdx.y) * 16 * AWT;
-  const uint32_t p0 = ptr<uint32_t>(pc.a[7])[1];
+  const uint32_t p0 = ptr<uint32_t>(pc.a[7])[1], sl = (uint32_t)pc.a[4];  // a4: slot (its page table)
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, tg = lane & 3, h = kvh * G + warp % G;
   const uint32_t r0 = t0 + 16 * (warp / G);  // this warp's first row
   const uint32_t nk = p0 + min(t0 + 16 * AWT, T), nkw = p0 + min(r0 + 16, T);  // keys of the block / of this warp
@@ -1194,7 +1211,7 @@ __global__ void __launch_bounds__(32 * G * AWT) k_attn_prefill(PC pc) {
   auto issue = [&](uint32_t k0, int b) {
     __half* Ks = Kst(b); __half* Vs = Ks + AKT * ARS;
     for (uint32_t i = threadIdx.x; i < AKT * 16; i += NT) {  // 16-byte pieces: key r, dims 8c..8c+7
-      uint32_t r = i / 16, c = i % 16, kp = k0 + r; size_t row = (size_t)kvh * ctx + min(kp, nk - 1);
+      uint32_t r = i / 16, c = i % 16, kp = k0 + r; size_t row = (size_t)kvh * ctx + kvcell(sl, min(kp, nk - 1));
       if (!KV8) {
         const uint32_t n = kp < nk ? 16 : 0;  // src size 0: zero fill
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"((uint32_t)__cvta_generic_to_shared(Ks + r * ARS + 8 * c)), "l"(ptr<const uint4>(pc.a[1]) + row * 16 + c), "r"(n));
