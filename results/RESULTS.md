@@ -1,7 +1,7 @@
 # Results (2026-12-13, several users at once 2026-12-16)
 
 Summary: faster than llama.cpp CUDA in decode on 8 of 9 models (+1% to +31%; Qwen3-8B Q3_K -6%), prompt processing
-97-100% on the Q4_K models and ahead on Q6_K / Q1_0 / Q2_0; speculative decoding 2-4x llama.cpp's best mode on code
+ahead on every model at 512 / 2048 / 8192 tokens (+3% to +31%, table "Prompt speed" below); speculative decoding 2-4x llama.cpp's best mode on code
 editing; OpenAI-compatible server. Details below.
 
 RTX 5060 Ti 8 GB, 198 W, LACT settings as found (see Step 7), CUDA 13.3. llama.cpp CUDA b12845 (`llama-bench -ngl 99
@@ -20,14 +20,45 @@ Every model's logits are checked against llama.cpp (decode, prefill and verify p
 | Bonsai-8B Q1_0 | 4891 | **5803** (+19%) | 230.4 | **236.0** (+2%) |
 | Ternary-Bonsai-8B Q2_0 | 4915 | **4993** (+2%) | 151.4 | **152.7** (+1%) |
 
+## Prompt speed, every model ahead (2026-12-17)
+`ours pp` (median of 2) vs `llama-bench -ngl 99 -fa 1 -p 512,2048,8192 -n 0 -r 2`, tok/s, f16 KV, same GGUF files:
+
+| Model | llama.cpp pp512 / 2048 / 8192 | ours pp512 / 2048 / 8192 |
+|---|---|---|
+| Qwen3-4B Q4_K_M | 7495 / 7237 / 5918 | **7805 / 7475 / 6064** |
+| Llama-3.2-3B Q4_K_M | 9278 / 9157 / 7560 | **10004 / 9763 / 8293** |
+| Shieldstral-1.0-3B Q4_K_M | 8888 / 8859 / 7407 | **9618 / 9313 / 7748** |
+| Qwen3-0.6B Q6_K | 27294 / 26987 / 20401 | **35830 / 32540 / 22791** |
+| Qwen3.5-0.8B Q4_K_M | 23470 / 24139 / 22915 | **26187 / 26278 / 24805** |
+| Qwen3-8B Q3_K_S | 3499 / 3469 / 3103 | **3638 / 3573 / 3224** |
+| Bonsai-8B Q1_0 | 4842 / 4762 / 4072 | **6201 / 5950 / 5040** |
+| Ternary-Bonsai-8B Q2_0 | 4831 / 4741 / 4095 | **5254 / 5083 / 4427** |
+| Gemma 4 E2B Q4_0 | 22456 / 27287 / 24919 | **29342 / 34799 / 32722** (was 17163 / 15368) |
+| Gemma 4 E4B Q4_0 | 9604 / 10437 / 9880 | **10848 / 11544 / 11140** (was 4917 / 4526) |
+| Bonsai-27B Q1_0, int8 KV, pp16384 | 1357 | **1394** (was 1189) |
+
+What changed (decode speed unchanged, temperature-0 exactness and prompt-split identity kept, checked on 4 models):
+- Q4_0 prompt GEMM on the Q4_K kernel (signed nibbles from ldmatrix'd raw bytes). The old k_gemm_lb Q4_0 path picked
+  weight words by a per-lane index, which compiles to divergent branches: 44 vs 69 TOPS on E4B's FFN shape.
+- Tensor-core prompt attention for Gemma's head-dim-512 layers (they used the decode kernel): two warps per head, each
+  with 256 of the dims, partial scores summed through shared memory.
+- Prompt attention with int8 KV: the next tile's bytes load into registers during the current tile's math (they were
+  loaded and converted synchronously). 32-key tiles for head dim 128 (2 blocks per SM), 16 for Qwen3.5-0.8B.
+- GEMM add epilogues load all old values first: one read-modify-write per element made every load wait for the
+  previous store (possible aliasing).
+- q/k norm + RoPE: one warp per head for prompt pieces (the one-block-per-head kernel stays for <= 8 rows).
+- Found on the way: Q4_K Gemma prompts read stale per-32 x sums (the attention merge and norm_add did not write them).
+
 ## Exact temperature 0, drafts in shared passes, host-RAM cache, images (2026-12-17)
 - Greedy answers are bit for bit plain decoding: `OURS_EXACT=1 OURS_VERIFY=2/7/16/32 ours check` gives logits identical to
   decode on all 13 test models (int8 KV too); `ours multitest` (multi passes) identical on 6; `ours pfsplit` (a prompt cut
   into pieces, or a cached prefix + 1..128 new tokens) identical. Server: 4 concurrent greedy chats give the same text as
   each alone (Gemma E2B + MTP, `--parallel 4`). Decode speed unchanged (Qwen3-4B 125.7 vs 126.5, E2B 191.6 vs 190.4,
   Bonsai-8B 245.6 vs 244.9, Ternary 148.0 vs 147.9 tok/s); multi passes (sampled) as before or faster (Qwen3-4B 4 rows
-  10.9 vs 11.5 ms); exact multi passes cost more only on Q1_0 (Bonsai-27B 4 rows 94 vs 22 ms: used only with a greedy
-  request in the pass).
+  10.9 vs 11.5 ms); exact multi passes cost more only on Q1_0 (Bonsai-27B 4 rows 47 ms, was 94, vs 22 ms sampled: used only with a
+  greedy request in the pass). On Q1_0 models an exact row costs about a decode step (the 1-bit dot products are
+  compute-bound), so greedy requests there do not draft (code_edit, Bonsai-27B: 75 tok/s greedy; sampled requests draft
+  as before). A tensor-core exact Q1_0 path (int8 mma sums, then the decode's float steps) would fix it: open.
 - Drafts in shared passes (E2B + MTP, `--parallel 4`, int8 KV, 300 tokens, tok/s total): 2 users greedy 457 vs 319, 2 users
   sampled 298 vs 262; 4 users 567 vs 562 greedy, 417 vs 421 sampled (the cost model stops drafting there).
 - `--cache-ram`: 4 long chats through 2 slots, then the first continues: 1340 of 1357 prompt tokens from host RAM (Qwen3-4B;

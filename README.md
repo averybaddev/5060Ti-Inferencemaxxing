@@ -6,7 +6,7 @@ CUDA kernels for the 5060 Ti (Blackwell, sm_120, 8 GB, 36 SMs), CUDA graphs and 
 Baseline: llama.cpp CUDA (build b12845, `b80ec40d0`), its best settings. Plan: [`PLAN.md`](PLAN.md).
 
 Status: decode faster than llama.cpp CUDA on 8 of 9 test models (Qwen3, Llama 3.2, Mistral 3, Qwen3.5 hybrid DeltaNet;
-Q4_K / Q6_K / Q3_K / Q1_0 / Q2_0), prompt processing at 97-100% or ahead, speculative decoding (n-gram + draft model)
+Q4_K / Q6_K / Q3_K / Q1_0 / Q2_0), prompt processing ahead on every model (+3% to +31% at 512 / 2048 / 8192 tokens; Gemma 4 E2B / E4B included), speculative decoding (n-gram + draft model)
 2-4x llama.cpp's best on code editing, OpenAI-compatible server serving several users at once (`--parallel N`, paged
 KV pool, batched decode; Bonsai-27B 4 users: 156 tok/s vs llama-server 127). Logits checked against llama.cpp on every path.
 Numbers: [`results/RESULTS.md`](results/RESULTS.md); baseline: [`results/BASELINE.md`](results/BASELINE.md); plan: [`PLAN.md`](PLAN.md).
@@ -102,7 +102,7 @@ sampled form), `OURS_NOSHARED=1` (no drafts in shared passes), `OURS_SCHEDDBG=1`
 `OURS_KSPLIT` (split-K parts for o/down, default 3), `OURS_GBN` (prefill GEMM token tile, 128), `OURS_GEMM1` (old GEMM),
 `OURS_NO_GLU` (separate gate/up GEMMs + row quantizer instead of the fused gate/up kernel), `OURS_NOCK=1` (no Qwen3.5
 prompt-cache checkpoints), `OURS_VMVH` (largest Qwen3.5 piece run as matvecs, 16), `OURS_MVB1=1` (older Q1_0 batched
-matvec), `OURS_PF_DECATT=1` (old Qwen3.5 prompt attention), `OURS_DEBUG_PROMPT=1` (server prints prompt token ids).
+matvec), `OURS_PF_DECATT=1` (decode attention for prompts), `OURS_PF_DECATT_F=1` (Gemma head-dim-512 layers only), `OURS_Q40LB=1` (old Q4_0 prompt GEMM), `OURS_DEBUG_PROMPT=1` (server prints prompt token ids).
 
 ## Prototypes
 `proto/q4k_mv.cu` (Q4_K matvec with PDL), `proto/bandwidth.cu` (memory read peak).

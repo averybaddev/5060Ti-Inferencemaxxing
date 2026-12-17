@@ -47,8 +47,12 @@ every path; results on all test models, not just one.
    host-RAM prompt cache (--cache-ram). The long-E2B "outlier" (position 463) is llama.cpp's own rounding: vs an F16-weight
    CPU reference, ours mean KL 0.0017 / max 0.15, llama.cpp Q4_0 0.0015 / 0.27.
 
+11. (2026-12-17, Miles: where we fall behind) Prompt speed ahead of llama.cpp on every model at 512 / 2048 / 8192 tokens
+   (results/RESULTS.md, "Prompt speed"): Q4_0 GEMM on the Q4_K kernel, tensor-core head-dim-512 prompt attention, int8-KV
+   loads overlapped, batched GEMM epilogue loads, warp-per-head RoPE, smaller attention tiles.
+
 ## Later (Miles, 2026-12-13)
-- Hybrid prompt processing: find out what llama.cpp's prefill does better (its MMQ kernels: stream-K, tile shapes,
+- (Done 2026-12-17, step 11.) Hybrid prompt processing: find out what llama.cpp's prefill does better (its MMQ kernels: stream-K, tile shapes,
   int8 smem layout, q8_1 quantization; flash attention) and use its techniques (or its kernels, MIT license) for
   prefill while keeping ours for decode. Feasible in principle: prefill is a separate path (`prefill_ub`) that only
   has to leave the same KV cache and hidden state behind. Targets: Qwen3-4B 7365 vs 7515, Qwen3.5-0.8B 23063 vs 23837,
