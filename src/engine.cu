@@ -448,6 +448,7 @@ struct Engine {
     const void* as = nullptr;
     if (hybrid) {  // Qwen3.5: head dim 256, RoPE on 64 dims, q = [q | gate] per head
       reg("qk_rope", kv8 ? (const void*)k_qk_rope<256, 64, 512, true> : (const void*)k_qk_rope<256, 64, 512, false>, 256);
+      reg("qk_rope1", kv8 ? (const void*)k_qk_rope1<256, 64, 512, true> : (const void*)k_qk_rope1<256, 64, 512, false>, 256);
 #define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true, 256, 512> : (const void*)k_attn_split<GG, false, 256, 512>;
       AS(1) AS(2) AS(4) AS(6) AS(8)
 #undef AS
@@ -458,6 +459,7 @@ struct Engine {
       reg("gdn_step_b", (const void*)k_gdn_step_b, 128); reg("gdn_norm", (const void*)k_gdn_norm, 128);
     } else {
       reg("qk_rope", kv8 ? (const void*)k_qk_rope<128, 128, 128, true> : (const void*)k_qk_rope<128, 128, 128, false>, 256);
+      reg("qk_rope1", kv8 ? (const void*)k_qk_rope1<128, 128, 128, true> : (const void*)k_qk_rope1<128, 128, 128, false>, 128);
 #define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true> : (const void*)k_attn_split<GG, false>;
       AS(1) AS(2) AS(3) AS(4) AS(8)
 #undef AS
@@ -490,7 +492,9 @@ struct Engine {
     reg("embed", (const void*)k_embed<GGML_Q6_K>, 256);
     const uint32_t G = NH / NKV, mc = attn_mc; const void *as = nullptr, *af = nullptr;
     reg("qk_rope_s", kv8 ? (const void*)k_qk_rope<256, 256, 256, true> : (const void*)k_qk_rope<256, 256, 256, false>, 256);
+    reg("qk_rope_s1", kv8 ? (const void*)k_qk_rope1<256, 256, 256, true> : (const void*)k_qk_rope1<256, 256, 256, false>, 256);
     reg("qk_rope_f", kv8 ? (const void*)k_qk_rope<512, 512, 512, true> : (const void*)k_qk_rope<512, 512, 512, false>, 256);
+    reg("qk_rope_f1", kv8 ? (const void*)k_qk_rope1<512, 512, 512, true> : (const void*)k_qk_rope1<512, 512, 512, false>, 512);
 #define AG(GG) if (G == GG) { as = kv8 ? (const void*)k_attn_split<GG, true, 256, 256, true> : (const void*)k_attn_split<GG, false, 256, 256, true>; \
                               af = kv8 ? (const void*)k_attn_split<GG, true, 512, 512, true> : (const void*)k_attn_split<GG, false, 512, 512, true>; }
     AG(1) AG(2) AG(4) AG(8)
@@ -916,7 +920,10 @@ struct Engine {
     if (T <= MVB_NC || exact || !P.count(gk(m, false))) { mvb(m, 0, T, out); return; }
     gemm(m, false, T, out, m.rows);
   }
-  void rope(const char* k, uint32_t nheads, PC r, uint32_t T) { r.u3 |= nheads << 16; dispatch(k, (nheads + 7) / 8, r, T); }  // k_qk_rope: 8 heads per block
+  void rope(const char* k, uint32_t nheads, PC r, uint32_t T) {  // k_qk_rope: 8 heads per block; <= 8 rows: k_qk_rope1 (lower latency, same rounding)
+    r.u3 |= nheads << 16;
+    if (T <= 8) dispatch(std::string(k) + "1", nheads, r, T); else dispatch(k, (nheads + 7) / 8, r, T);
+  }
   void norm_add(uint64_t p, uint64_t w, float scale, uint32_t T, uint64_t X) {  // X += RMSNorm(p) * w, then * scale (0: none)
     PC n{}; n.a[0] = X; n.a[1] = p; n.a[2] = w; n.u0 = D; n.f0 = eps; n.f1 = scale; dispatch("norm_add", T, n);
   }
