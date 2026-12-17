@@ -546,7 +546,13 @@ struct Engine {
           reg(k + "_32", add ? (const void*)k_gemm_q3k<true, 32, 2> : (const void*)k_gemm_q3k<false, 32, 2>, 256, 2 * q3stage<32>());
           continue;
         }
-        if (!getenv("OURS_GEMM1") && (m.type == GGML_Q4_0 || m.type == GGML_Q8_0)) {  // Q4_0 / Q8_0: k_gemm_lb (4 blocks per K step), 128 / 32 tokens
+        if (!getenv("OURS_GEMM1") && !getenv("OURS_Q40LB") && m.type == GGML_Q4_0) {  // Q4_0: the Q4_K kernel (Q40 mode), 128 / 64 / 32 tokens
+          reg(k, add ? (const void*)k_gemm_q4k<true, 128, 1, false, true> : (const void*)k_gemm_q4k<false, 128, 1, false, true>, 256, 2 * q4stage<128>());
+          reg(k + "_64", add ? (const void*)k_gemm_q4k<true, 64, 2, false, true> : (const void*)k_gemm_q4k<false, 64, 2, false, true>, 256, 2 * q4stage<64>());
+          reg(k + "_32", add ? (const void*)k_gemm_q4k<true, 32, 2, false, true> : (const void*)k_gemm_q4k<false, 32, 2, false, true>, 256, 2 * q4stage<32>());
+          continue;
+        }
+        if (!getenv("OURS_GEMM1") && (m.type == GGML_Q4_0 || m.type == GGML_Q8_0)) {  // Q8_0 (and Q4_0 with OURS_Q40LB): k_gemm_lb (4 blocks per K step), 128 / 32 tokens
 #define LB4(T) if (m.type == T) { reg(k, add ? (const void*)k_gemm_lb<T, true, 128, 1> : (const void*)k_gemm_lb<T, false, 128, 1>, 256, 2 * lbstage<T, 128>()); \
                                   reg(k + "_32", add ? (const void*)k_gemm_lb<T, true, 32, 2> : (const void*)k_gemm_lb<T, false, 32, 2>, 256, 2 * lbstage<T, 32>()); }
           LB4(GGML_Q4_0) LB4(GGML_Q8_0)
@@ -633,9 +639,11 @@ struct Engine {
     const bool v2 = !getenv("OURS_GEMM1"), small = v2 && T <= 32 && P.count(gk(m, add) + "_32");
     const bool lb = v2 && (m.type == GGML_Q1_0 || m.type == GGML_Q2_0 || m.type == GGML_Q3_K || m.type == GGML_Q4_0 || m.type == GGML_Q8_0);
     uint32_t bn = small ? 32 : lb ? (m.type == GGML_Q2_0 ? 64 : 128) : v2 && (m.type == GGML_Q4_K || m.type == GGML_Q6_K) ? gbn : GBN;
+    const bool b64 = !small && bn == 128 && (uint64_t)m.rows * T <= 2560u * 512 && P.count(gk(m, add) + "_64");  // few 128-tiles: 64-token tiles fill the SMs better
+    if (b64) bn = 64;
     if (split > 1 && (getenv("OURS_GEMM1") || !add || (m.type != GGML_Q4_K && m.type != GGML_Q6_K && !lb) || (uint64_t)(split - 1) * T * ldo > (uint64_t)UB * F)) split = 1;
     p.a[8] = PG; pend = split - 1;
-    dispatch(gk(m, add) + (small ? "_32" : ""), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM, split);
+    dispatch(gk(m, add) + (small ? "_32" : b64 ? "_64" : ""), (T + bn - 1) / bn, p, (m.rows + GBM - 1) / GBM, split);
   }
   // GPU state words (and the host mirror). One word goes through a kernel parameter: an async copy reads its pinned source
   // only when the stream reaches it, after later micro-batches have rewritten it (positions of micro-batch 3+ were wrong).
@@ -916,13 +924,14 @@ struct Engine {
     PC a{}; a.a[0] = PQ + (uint64_t)c0 * QD * 4; a.a[1] = y.kk; a.a[2] = y.vv; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT + (uint64_t)c0 * QD * 4; a.a[8] = c0;
     a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc | (mode == 2 ? 1u << 31 : cur_slot << 16); uint32_t w = y.swa ? SWA : 0; memcpy(&a.f0, &w, 4);
     dispatch("attn_" + h, NKV * SMAX, a, T);
-    // the merge also quantizes its output rows for the o projection (as quant_rows would: PQ8 / PD8 / PS16)
+    // the merge also quantizes its output rows for the o projection (as quant_rows would: PQ8 / PD8 / PS16 / PS32)
     a.a[0] = PQ8 + (uint64_t)c0 * QD; a.a[1] = PD8 + (uint64_t)c0 * QD / 32 * 4; a.a[2] = PS16 + (uint64_t)c0 * QD / 16 * 4; a.a[6] = 0; a.u3 = SMAX;
+    a.a[8] = PS32 ? PS32 + (uint64_t)c0 * QD / 32 * 4 : 0;  // x32: the Q4_K GEMM's min term (was never written here: Q4_K Gemma prompts read stale sums)
     dispatch("merge_" + h, NH, a, T);
   }
   // X += RMSNorm(p) * w (* scale), then (q: the next matvec's input) the new rows quantized, RMS-normed with w2 if given
   void norm_add_q(uint64_t p, uint64_t w, float scale, uint32_t T, uint64_t X, uint64_t w2) {
-    PC n{}; n.a[0] = X; n.a[1] = p; n.a[2] = w; n.a[3] = PQ8; n.a[4] = PD8; n.a[5] = PS16; n.a[6] = w2; n.u0 = D; n.f0 = eps; n.f1 = scale; dispatch("norm_add", T, n);
+    PC n{}; n.a[0] = X; n.a[1] = p; n.a[2] = w; n.a[3] = PQ8; n.a[4] = PD8; n.a[5] = PS16; n.a[6] = w2; n.a[8] = PS32; n.u0 = D; n.f0 = eps; n.f1 = scale; dispatch("norm_add", T, n);
   }
   // inq: X's rows already quantized with this layer's attn_norm (the previous layer's last norm_add_q); fuse: this layer's
   // last norm_add quantizes for the next layer
