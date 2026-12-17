@@ -572,45 +572,63 @@ __device__ __forceinline__ void kvstore(uint64_t base, uint32_t ctx, uint32_t nk
   if ((d & 31) == 0) ptr<__half>(base + (uint64_t)nkvh * ctx * HD)[row * (HD / 32) + d / 32] = __float2half(sc);
 }
 
+// q / k RMS norm (u3 bit 1) + RoPE (bit 0: neox) of one head per warp (8 per block: block x = heads 8x .. 8x + 7 of the
+// u3 >> 16 heads: q heads, then k, then v), row blockIdx.y; k and v go to the cache (v: RMS norm without weight if
+// bit 3, Gemma 4). Lane holds dims lane + 32 j. (Was one block per head and row, with a block barrier per norm.)
 template <int HD, int NROT, int QS, bool KV8>
-__global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
+__global__ void __launch_bounds__(256) k_qk_rope(PC pc) {
   pdl_trigger(); pdl_wait();
-  __shared__ float t[HD], red[HD / 32];
-  const uint32_t h = blockIdx.x, d = threadIdx.x, tr = blockIdx.y, NH = pc.u1, NKV = pc.u2, ctx = pc.u0;  // ctx: pool cells
-  const bool multi = pc.u3 & 4;  // u3 bit 2: rows of different sequences (row table); else slot u3 >> 8, positions state[1] + row
+  constexpr int E = HD / 32; constexpr uint32_t HR = NROT / 2;
+  const uint32_t lane = threadIdx.x & 31, h = blockIdx.x * 8 + (threadIdx.x >> 5), tr = blockIdx.y, NH = pc.u1, NKV = pc.u2, ctx = pc.u0;  // ctx: pool cells
+  if (h >= (pc.u3 >> 16 & 0xFF)) return;
+  const bool multi = pc.u3 & 4;  // u3 bit 2: rows of different sequences (row table); else slot (u3 >> 8) & 0xFF, positions state[1] + row
   const uint32_t pos = multi ? c_rt[3 * tr + 1] : ptr<uint32_t>(pc.a[7])[1] + tr, cl = kvcell(multi ? c_rt[3 * tr + 2] : (pc.u3 >> 8) & 0xFF, pos);
+  float x[E];
   if (h >= NH + NKV) {
-    uint32_t kv = h - NH - NKV; float y = ptr<float>(pc.a[2])[(tr * NKV + kv) * HD + d];
-    if (pc.u3 & 8) {  // u3 bit 3: RMS norm of V without weight (Gemma 4)
-      float ss = warp_sum(y * y); if ((d & 31) == 0) red[d >> 5] = ss;
-      __syncthreads();
-      float tot = 0; for (int w = 0; w < HD / 32; w++) tot += red[w];
-      y *= rsqrtf(tot / HD + pc.f0);
-    }
-    kvstore<HD, KV8>(pc.a[6], ctx, NKV, (size_t)kv * ctx + cl, d, y);
+    const uint32_t kv = h - NH - NKV; const float* V = ptr<const float>(pc.a[2]) + (size_t)(tr * NKV + kv) * HD;
+    float ss = 0;
+#pragma unroll
+    for (int j = 0; j < E; j++) { x[j] = V[lane + 32 * j]; ss += x[j] * x[j]; }
+    if (pc.u3 & 8) { const float r = rsqrtf(warp_sum(ss) / HD + pc.f0);
+#pragma unroll
+      for (int j = 0; j < E; j++) x[j] *= r; }
+#pragma unroll
+    for (int j = 0; j < E; j++) kvstore<HD, KV8>(pc.a[6], ctx, NKV, (size_t)kv * ctx + cl, lane + 32 * j, x[j]);
     return;
   }
   const bool isq = h < NH;
-  float* src = ptr<float>(isq ? pc.a[0] : pc.a[1]);
-  const size_t idx = isq ? ((size_t)tr * NH + h) * QS + d : ((size_t)tr * NKV + h - NH) * HD + d;
-  float x = src[idx];
+  float* src = ptr<float>(isq ? pc.a[0] : pc.a[1]) + (isq ? ((size_t)tr * NH + h) * QS : ((size_t)tr * NKV + h - NH) * HD);
+  float ss = 0;
+#pragma unroll
+  for (int j = 0; j < E; j++) { x[j] = src[lane + 32 * j]; ss += x[j] * x[j]; }
   if (pc.u3 & 2) {
-    float ss = warp_sum(x * x); if ((d & 31) == 0) red[d >> 5] = ss;
-    __syncthreads();
-    float tot = 0; for (int w = 0; w < HD / 32; w++) tot += red[w];
-    x *= rsqrtf(tot / HD + pc.f0) * ptr<float>(isq ? pc.a[3] : pc.a[4])[d];
+    const float r = rsqrtf(warp_sum(ss) / HD + pc.f0); const float* w = ptr<const float>(isq ? pc.a[3] : pc.a[4]);
+#pragma unroll
+    for (int j = 0; j < E; j++) x[j] *= r * w[lane + 32 * j];
   }
-  t[d] = x;
-  __syncthreads();
-  const bool neox = pc.u3 & 1; constexpr uint32_t HR = NROT / 2;
-  const uint32_t i = neox ? (d & (HR - 1)) : (d >> 1), partner = d < NROT ? (neox ? (d ^ HR) : (d ^ 1)) : d;
-  const bool lo = neox ? (d & HR) == 0 : (d & 1) == 0;
-  float theta = (float)pos * ptr<float>(pc.a[8])[min(i, HR - 1)];
-  float f = theta * 0.15915494309189535f; float ang = (f - floorf(f)) * 6.283185307179586f;  // range-reduce first
-  float c = cosf(ang) * pc.f1, s = sinf(ang) * pc.f1, o = t[partner];
-  float y = d >= NROT ? x : lo ? x * c - o * s : o * s + x * c;
-  if (isq) src[idx] = y;
-  else kvstore<HD, KV8>(pc.a[5], ctx, NKV, (size_t)(h - NH) * ctx + cl, d, y);
+  const bool neox = pc.u3 & 1;
+  float o[E];  // the rotation partner of each dim (neox: d ^ HR, else d ^ 1)
+#pragma unroll
+  for (int j = 0; j < E; j++) {
+    const float s1 = __shfl_xor_sync(~0u, x[j], 1);
+    float sh = s1;
+    if constexpr (HR < 32) sh = __shfl_xor_sync(~0u, x[j], HR);
+    else sh = x[(j ^ (HR / 32)) % E];
+    o[j] = neox ? sh : s1;
+  }
+#pragma unroll
+  for (int j = 0; j < E; j++) {
+    const uint32_t d = lane + 32 * j; float y = x[j];
+    if (d < NROT) {
+      const uint32_t i = neox ? (d & (HR - 1)) : (d >> 1); const bool lo = neox ? (d & HR) == 0 : (d & 1) == 0;
+      const float theta = (float)pos * ptr<float>(pc.a[8])[min(i, HR - 1)];
+      const float f = theta * 0.15915494309189535f, ang = (f - floorf(f)) * 6.283185307179586f;  // range-reduce first
+      const float c = cosf(ang) * pc.f1, sn = sinf(ang) * pc.f1;
+      y = lo ? x[j] * c - o[j] * sn : o[j] * sn + x[j] * c;
+    }
+    if (isq) src[d] = y;
+    else kvstore<HD, KV8>(pc.a[5], ctx, NKV, (size_t)(h - NH) * ctx + cl, d, y);
+  }
 }
 
 // ---- flash-decoding attention, part 1 (head dim 128, f16 KV) ----

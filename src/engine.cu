@@ -457,7 +457,7 @@ struct Engine {
       reg("gdn_conv_b", (const void*)k_gdn_conv_b, 64); reg("gdn_qknorm", (const void*)k_gdn_qknorm, 128);
       reg("gdn_step_b", (const void*)k_gdn_step_b, 128); reg("gdn_norm", (const void*)k_gdn_norm, 128);
     } else {
-      reg("qk_rope", kv8 ? (const void*)k_qk_rope<128, 128, 128, true> : (const void*)k_qk_rope<128, 128, 128, false>, 128);
+      reg("qk_rope", kv8 ? (const void*)k_qk_rope<128, 128, 128, true> : (const void*)k_qk_rope<128, 128, 128, false>, 256);
 #define AS(GG) if (G == GG) as = kv8 ? (const void*)k_attn_split<GG, true> : (const void*)k_attn_split<GG, false>;
       AS(1) AS(2) AS(3) AS(4) AS(8)
 #undef AS
@@ -489,7 +489,7 @@ struct Engine {
     reg("embed", (const void*)k_embed<GGML_Q6_K>, 256);
     const uint32_t G = NH / NKV, mc = attn_mc; const void *as = nullptr, *af = nullptr;
     reg("qk_rope_s", kv8 ? (const void*)k_qk_rope<256, 256, 256, true> : (const void*)k_qk_rope<256, 256, 256, false>, 256);
-    reg("qk_rope_f", kv8 ? (const void*)k_qk_rope<512, 512, 512, true> : (const void*)k_qk_rope<512, 512, 512, false>, 512);
+    reg("qk_rope_f", kv8 ? (const void*)k_qk_rope<512, 512, 512, true> : (const void*)k_qk_rope<512, 512, 512, false>, 256);
 #define AG(GG) if (G == GG) { as = kv8 ? (const void*)k_attn_split<GG, true, 256, 256, true> : (const void*)k_attn_split<GG, false, 256, 256, true>; \
                               af = kv8 ? (const void*)k_attn_split<GG, true, 512, 512, true> : (const void*)k_attn_split<GG, false, 512, 512, true>; }
     AG(1) AG(2) AG(4) AG(8)
@@ -687,7 +687,7 @@ struct Engine {
         quant_rows(PX, y.attn_norm, D, T); mvb(y.q, 0, T, PQ); mvb(y.k, 0, T, PK); mvb(y.v, 0, T, PV);
         PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
         r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0) | cur_slot << 8; r.f0 = eps; r.f1 = rope_mscale;
-        dispatch("qk_rope", NH + 2 * NKV, r, T);
+        rope("qk_rope", NH + 2 * NKV, r, T);
         PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc | cur_slot << 16;
         dispatch("attn_split", NKV * SMAX, a, T);  // flash-decoding, one grid row per token
         a.a[0] = a.a[1] = a.a[2] = 0; a.u3 = SMAX; dispatch("attn_merge", NH, a, T);
@@ -755,7 +755,7 @@ struct Engine {
         mvb(y.q, 0, T, PQ); mvb(y.k, 0, T, PK); mvb(y.v, 0, T, PV);
         PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
         r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0) | 4; r.f0 = eps; r.f1 = rope_mscale;
-        dispatch("qk_rope", NH + 2 * NKV, r, T);
+        rope("qk_rope", NH + 2 * NKV, r, T);
         PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc | 1u << 31;
         dispatch("attn_split", NKV * SMAX, a, T);
         a.a[0] = a.a[1] = a.a[2] = 0; a.a[6] = hybrid ? PQ : 0; a.u3 = SMAX; dispatch("attn_merge", NH, a, T);
@@ -850,7 +850,7 @@ struct Engine {
       gemm(y.q, false, T, PQ, QF); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD);
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0) | cur_slot << 8; r.f0 = eps; r.f1 = rope_mscale;
-      dispatch("qk_rope", NH + 2 * NKV, r, T);
+      rope("qk_rope", NH + 2 * NKV, r, T);
       if (!P.count("attn_prefill") || mvrows || getenv("OURS_PF_DECATT")) {  // decode attention over VMAX-row chunks (short Qwen3.5 pieces / verify; debugging)
         for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
           uint32_t rows = std::min(VMAX, T - c0);
@@ -915,6 +915,7 @@ struct Engine {
     if (T <= MVB_NC || exact || !P.count(gk(m, false))) { mvb(m, 0, T, out); return; }
     gemm(m, false, T, out, m.rows);
   }
+  void rope(const char* k, uint32_t nheads, PC r, uint32_t T) { r.u3 |= nheads << 16; dispatch(k, (nheads + 7) / 8, r, T); }  // k_qk_rope: 8 heads per block
   void norm_add(uint64_t p, uint64_t w, float scale, uint32_t T, uint64_t X) {  // X += RMSNorm(p) * w, then * scale (0: none)
     PC n{}; n.a[0] = X; n.a[1] = p; n.a[2] = w; n.u0 = D; n.f0 = eps; n.f1 = scale; dispatch("norm_add", T, n);
   }
@@ -948,7 +949,7 @@ struct Engine {
     mm(y.q, T, PQ); if (y.haskv) { mm(y.k, T, PK); mm(y.v, T, PV); }
     PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = y.kk; r.a[6] = y.vv; r.a[8] = y.swa ? rope_s : rope_a;
     r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = 1 | 2 | 8 | (mode == 2 ? 4 : 0) | cur_slot << 8; r.f0 = eps; r.f1 = 1.0f;
-    dispatch(y.swa ? "qk_rope_s" : "qk_rope_f", y.haskv ? NH + 2 * NKV : NH, r, T);  // KV-sharing layers: queries only
+    rope(y.swa ? "qk_rope_s" : "qk_rope_f", y.haskv ? NH + 2 * NKV : NH, r, T);  // KV-sharing layers: queries only
     const std::string pk = y.swa ? "pfattn_s" : "pfattn_f";
     if (mode == 1 && (T > 16 || pfx) && !exact && P.count(pk)) {  // prompt pieces: the tensor-core kernels
       PC a{}; a.a[0] = PQ; a.a[1] = y.kk; a.a[2] = y.vv; a.a[4] = cur_slot; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = T;
@@ -1072,7 +1073,7 @@ struct Engine {
         quant_rows(mt.X, y.attn_norm, mt.D, 1); mm(y.q, 1, mt.Q);
         PC r{}; r.a[0] = mt.Q; r.a[3] = y.q_norm; r.a[5] = src.kk; r.a[6] = src.vv; r.a[8] = y.swa ? mt.rope_s : mt.rope_a;
         r.u0 = NCELL; r.u1 = mt.NH; r.u2 = mt.NKV; r.u3 = 1 | 2 | cur_slot << 8; r.f0 = eps; r.f1 = 1.0f;
-        dispatch(y.swa ? "qk_rope_s" : "qk_rope_f", mt.NH, r);  // queries only
+        rope(y.swa ? "qk_rope_s" : "qk_rope_f", mt.NH, r, 1);  // queries only
         PC a{}; a.a[0] = mt.Q; a.a[1] = src.kk; a.a[2] = src.vv; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = mt.ATT;
         a.u0 = NCELL; a.u1 = mt.NH; a.u2 = mt.NKV; a.u3 = attn_mc | cur_slot << 16 | 1u << 30; uint32_t w = y.swa ? SWA : 0; memcpy(&a.f0, &w, 4);
         dispatch("mattn_" + h, mt.NKV * SMAX, a);
@@ -1167,7 +1168,7 @@ struct Engine {
       quant(x, y.attn_norm, D); mv(y.q, 0, q); mv(y.k, 0, k); mv(y.v, 0, v);
       PC r{}; r.a[0] = q; r.a[1] = k; r.a[2] = v; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = (uint64_t)kv + (2 * y.li) * kvl; r.a[6] = (uint64_t)kv + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0) | cur_slot << 8; r.f0 = eps; r.f1 = rope_mscale;
-      dispatch("qk_rope", NH + 2 * NKV, r);
+      rope("qk_rope", NH + 2 * NKV, r, 1);
       PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc | cur_slot << 16;
       dispatch("attn_split", NKV * SMAX, a);
       PC mg = a; mg.a[0] = x8; mg.a[1] = xd; mg.a[2] = xs; mg.a[6] = hybrid ? q : 0; mg.u3 = SMAX; dispatch("attn_merge", NH, mg);
