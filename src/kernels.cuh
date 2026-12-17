@@ -1330,7 +1330,7 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) { __half2 h = __fl
 // Block = (KV head, 32 query rows), 2G warps: warp w = head kvh * G + w % G, rows t0 + 16 (w / G) .. +15. K/V tiles of
 // AKT keys go through a 2-stage cp.async pipeline (int8 KV: converted to f16 by the loading threads instead). Keys >= nk
 // are zero-filled: P * NaN of a stale row would be NaN.
-constexpr int AKT = 64, ARS = 136, AWT = 2;  // keys per tile; smem row stride in halves (272 B); 16-row groups per block
+constexpr int AKT = 32, ARS = 136, AWT = 2;  // keys per tile (32: 2 blocks per SM; 64 was 4% slower at 8k); smem row stride in halves (272 B); 16-row groups per block
 template <int HD = 128, int KT = AKT> __host__ __device__ constexpr int attn_smem() { return 2 * 2 * KT * (HD + 8) * 2; }
 // DS > 1 (Gemma's head dim 512): DS warps share one (head, 16 rows): each takes HD / DS of the dims for Q K^T (partial
 // scores summed through shared memory, so all DS hold the same S) and for O. G = heads per block (blocks x = NKV * NH /

@@ -471,10 +471,11 @@ struct Engine {
 #undef AP
     if (!hybrid) reg("attn_prefill", ap, 32 * G * AWT, attn_smem());
     else {  // Qwen3.5 (head dim 256, gated): 32-key tiles, one 16-row group per block; prompt pieces > vmvh rows
-#define AP2(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true, 256, 512, 32, 1> : (const void*)k_attn_prefill<GG, false, 256, 512, 32, 1>;
+      const bool k16 = G <= 4;  // 16-key tiles: 2 blocks per SM with <= 4 warps (Qwen3.5-0.8B pp8192 +3%; G 6, Bonsai-27B: no gain)
+#define AP2(GG) if (G == GG) ap = k16 ? (kv8 ? (const void*)k_attn_prefill<GG, true, 256, 512, 16, 1> : (const void*)k_attn_prefill<GG, false, 256, 512, 16, 1>) : kv8 ? (const void*)k_attn_prefill<GG, true, 256, 512, 32, 1> : (const void*)k_attn_prefill<GG, false, 256, 512, 32, 1>;
       AP2(1) AP2(2) AP2(4) AP2(6) AP2(8)
 #undef AP2
-      if (ap && !getenv("OURS_PF_DECATT")) { reg("attn_prefill", ap, 32 * G, attn_smem<256, 32>()); pfrows = 16; }
+      if (ap && !getenv("OURS_PF_DECATT")) { reg("attn_prefill", ap, 32 * G, k16 ? attn_smem<256, 16>() : attn_smem<256, 32>()); pfrows = 16; }
     }
     reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 256); reg("quant_rows", (const void*)k_quant_rows, 256);
   }
