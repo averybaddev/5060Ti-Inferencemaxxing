@@ -189,14 +189,14 @@ __host__ __device__ constexpr int mv_units(int ty) { return ty == GGML_Q4_K || t
 __host__ __device__ constexpr int mv_loads(int ty) { return ty == GGML_Q4_K || ty == GGML_Q8_0 ? 2 : ty == GGML_Q6_K || ty == GGML_Q3_K ? 4 : 1; }   // uint4 loads per unit
 // Weight loads of one unit (u-th unit of a row; blk = 256-block index of row, U units per 256).
 template <int TY>
-__device__ __forceinline__ void lowbit_load(uint4* w, uint16_t& dd, uint64_t q, uint64_t h, size_t row, uint32_t NB, int u) {
+__device__ __forceinline__ void lowbit_load(uint4* w, uint16_t& dd, uint64_t q, uint64_t h, size_t row, uint32_t NB, int u, bool ca = false) {
   if constexpr (TY == GGML_Q3_K) {
     const size_t blk = row * NB + u / 2; const uint4* Q = ptr<const uint4>(q) + (blk * 2 + u % 2) * 3;
     w[0] = __ldcs(Q); w[1] = __ldcs(Q + 1); w[2] = __ldcs(Q + 2); w[3] = __ldg(ptr<const uint4>(h) + blk);
   } else if constexpr (TY == GGML_Q8_0) {  // a block = 32 int8 (two uint4) + f16 d
     const size_t b = row * NB * mv_units(TY) + u; w[0] = __ldcs(ptr<const uint4>(q) + 2 * b); w[1] = __ldcs(ptr<const uint4>(q) + 2 * b + 1); dd = __ldg(ptr<const uint16_t>(h) + b);
   } else {
-    const size_t b = row * NB * mv_units(TY) + u; w[0] = __ldcs(ptr<const uint4>(q) + b); dd = __ldg(ptr<const uint16_t>(h) + b);
+    const size_t b = row * NB * mv_units(TY) + u; w[0] = ca ? __ldca(ptr<const uint4>(q) + b) : __ldcs(ptr<const uint4>(q) + b); dd = __ldg(ptr<const uint16_t>(h) + b);
   }
 }
 // sum over the unit's weights of w * x (x: int8 x8 + per-32 scale xd + per-16 d*sum xs, indexed by absolute position)
@@ -269,9 +269,10 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   // TP (Q1_0): a row's units padded to whole warps, so a lane holds the same units of every row and its x loads are
   // shared by all of them (at K = 5120 / 6144 / 17408 lanes straddled rows: x re-read per row, half speed)
   constexpr bool PAD = TY == GGML_Q1_0;  // Q2_0 measured slower this way (Ternary-Bonsai-8B -1.3%)
-  // MC (Q1_0 only): one row per warp (padded rows: a lane's units and their order do not depend on R), so the weights of a
-  // row fit in registers while the columns loop
-  constexpr int TP = PAD ? (TU + 31) / 32 * 32 : TU, R = MC ? 1 : mv_rows(TY, K, NM), NT = NM * R * TP, IT = (NT + 31) / 32;
+  // MC (Q1_0 only): the decode kernel itself, once per column; columns after the first reload the block's weights
+  // (cached: L1 / L2 hits), so registers stay as in decode (kept across columns they spilled) and so does the rounding.
+  // (Was one row per warp, the weights kept in registers: slower per column than separate decode steps.)
+  constexpr int TP = PAD ? (TU + 31) / 32 * 32 : TU, R = mv_rows(TY, K, NM), NT = NM * R * TP, IT = (NT + 31) / 32;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const uint32_t rows = pc.u0, rg = blockIdx.x * MV_WARPS + warp;
   pdl_trigger();
@@ -281,7 +282,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   for (int i = 0; i < IT; i++) {
     int t = lane + 32 * i, m = t / (R * TP), r = (t / TP) % R, u = t % TP; if (t >= NT || u >= TU || !active) continue;
     size_t blk = (size_t)min(rg * R + r, rows - 1) * NB + u / U;
-    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], min(rg * R + r, rows - 1), NB, u); continue; }
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], min(rg * R + r, rows - 1), NB, u, MC); continue; }
     if (TY == GGML_Q4_K) {
       const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint4* H = ptr<const uint4>(m ? pc.a[3] : pc.a[1]);
       w[i][0] = __ldcs(Q + blk * 8 + u % U); w[i][1] = __ldg(H + blk);
@@ -300,6 +301,13 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
 #pragma unroll 1  // kept rolled: unrolled, the compiler mixed up the columns' x (Q2_0: wrong columns 1..)
   for (uint32_t col = 0; col < ncol; col++) {
   if (col) __syncthreads();  // the previous column's reads of x are done
+  if constexpr (MC) if (col && active) {  // the weights again (L1 / L2), so they need not stay in registers across columns
+#pragma unroll
+    for (int i = 0; i < IT; i++) {
+      int t = lane + 32 * i, m = t / (R * TP), r = (t / TP) % R, u = t % TP; if (t >= NT || u >= TU) continue;
+      lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], min(rg * R + r, rows - 1), NB, u, true);
+    }
+  }
   {
     const int4* g8 = ptr<const int4>(pc.a[4] + (uint64_t)col * K); const float* gd = ptr<const float>(pc.a[5]) + (size_t)col * (K / 32);
     const float* gs = ptr<const float>(pc.a[8]) + (size_t)col * (K / 16);

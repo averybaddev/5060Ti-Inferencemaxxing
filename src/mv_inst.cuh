@@ -20,7 +20,7 @@ template <int MODE, bool MC = false> static Kern mv_one(uint32_t K, uint32_t W) 
 #undef X
     default: fprintf(stderr, "no matvec kernel for K = %u (add it to KLIST)\n", K); exit(1);
   }
-  k.rpw = MC ? 1 : mv_rows(MV_TY, K, MODE >= 2 ? 2 : 1);
+  k.rpw = mv_rows(MV_TY, K, MODE >= 2 ? 2 : 1);
   return k;
 }
 #endif
