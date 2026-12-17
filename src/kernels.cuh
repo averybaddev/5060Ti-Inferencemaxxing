@@ -1314,17 +1314,22 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) { __half2 h = __fl
 // are zero-filled: P * NaN of a stale row would be NaN.
 constexpr int AKT = 64, ARS = 136, AWT = 2;  // keys per tile; smem row stride in halves (272 B); 16-row groups per block
 template <int HD = 128, int KT = AKT> __host__ __device__ constexpr int attn_smem() { return 2 * 2 * KT * (HD + 8) * 2; }
+// DS > 1 (Gemma's head dim 512): DS warps share one (head, 16 rows): each takes HD / DS of the dims for Q K^T (partial
+// scores summed through shared memory, so all DS hold the same S) and for O. G = heads per block (blocks x = NKV * NH /
+// NKV / G). Extra shared memory: the partial scores, [warps][32 lanes][KT / 2] floats.
+template <int HD, int KT, int G, int DS> __host__ __device__ constexpr int attn_smem_ds() { return attn_smem<HD, KT>() + G * DS * 32 * (KT / 2) * 4; }
 // HD 256 (Qwen3.5): QS = 2 HD (q | gate per head: the output is gated, as attn_merge does), KT 32 keys, WT 1 row group
 // GEM (Gemma 4): no score scale (q, k RMS-normed), f0 (bits) = sliding window (0: none)
-template <int G, bool KV8, int HD = 128, int QS = 128, int KT = AKT, int WT = AWT, bool GEM = false>
-__global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
+template <int G, bool KV8, int HD = 128, int QS = 128, int KT = AKT, int WT = AWT, bool GEM = false, int DS = 1>
+__global__ void __launch_bounds__(32 * G * WT * DS) k_attn_prefill(PC pc) {
   pdl_trigger(); pdl_wait();
   extern __shared__ __align__(16) uint8_t asm_[];
-  constexpr int NT = 32 * G * WT, RS = HD + 8;  // RS: smem row stride in halves
-  const uint32_t NH = pc.u1, NKV = pc.u2, T = pc.u3, ctx = pc.u0, kvh = blockIdx.x, t0 = (gridDim.y - 1 - blockIdx.y) * 16 * WT;
+  constexpr int NT = 32 * G * WT * DS, RS = HD + 8, HW = HD / DS;  // RS: smem row stride in halves; HW: dims per warp
+  const uint32_t NH = pc.u1, NKV = pc.u2, T = pc.u3, ctx = pc.u0, nsub = NH / NKV / G, kvh = blockIdx.x / nsub, t0 = (gridDim.y - 1 - blockIdx.y) * 16 * WT;
   const uint32_t p0 = ptr<uint32_t>(pc.a[7])[1], sl = (uint32_t)pc.a[4];  // a4: slot (its page table)
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, tg = lane & 3, h = kvh * G + warp % G;
-  const uint32_t r0 = t0 + 16 * (warp / G);  // this warp's first row
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, wq = warp / DS, wd = warp % DS, g = lane >> 2, tg = lane & 3;
+  const int h = kvh * (NH / NKV) + (blockIdx.x % nsub) * G + wq % G;
+  const uint32_t r0 = t0 + 16 * (wq / G);  // this warp's first row
   const uint32_t nk = p0 + min(t0 + 16 * WT, T), nkw = p0 + min(r0 + 16, T);  // keys of the block / of this warp
   auto Kst = [&](int b) { return (__half*)asm_ + b * 2 * KT * RS; };
   auto issue = [&](uint32_t k0, int b) {
@@ -1354,20 +1359,20 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
   const uint32_t kst = WIN && qf + 1 > WIN ? (qf + 1 - WIN) / KT * KT : 0;
   issue(kst, 0);
   // Q fragments: rows r0 + g (+8), 8 chunks of 16 dims
-  uint32_t qa[HD / 16][4];
+  uint32_t qa[HW / 16][4];
   {
     const float* Q = ptr<const float>(pc.a[0]);
     const uint32_t ra = min(r0 + g, T - 1), rb = min(r0 + g + 8, T - 1);
-    const float* qa_ = Q + ((size_t)ra * NH + h) * QS; const float* qb_ = Q + ((size_t)rb * NH + h) * QS;
+    const float* qa_ = Q + ((size_t)ra * NH + h) * QS + wd * HW; const float* qb_ = Q + ((size_t)rb * NH + h) * QS + wd * HW;
 #pragma unroll
-    for (int kc = 0; kc < HD / 16; kc++) {
+    for (int kc = 0; kc < HW / 16; kc++) {
       int d = kc * 16 + tg * 2;
       float2 a0 = *(const float2*)(qa_ + d), b0 = *(const float2*)(qb_ + d), a1 = *(const float2*)(qa_ + d + 8), b1 = *(const float2*)(qb_ + d + 8);
       qa[kc][0] = pack_h2(a0.x, a0.y); qa[kc][1] = pack_h2(b0.x, b0.y); qa[kc][2] = pack_h2(a1.x, a1.y); qa[kc][3] = pack_h2(b1.x, b1.y);
     }
   }
   // O accumulates in f16 (as llama.cpp does: f32 accumulation is half rate on GeForce); S = Q K^T stays f32
-  uint32_t o[HD / 8][2] = {};  // half2: row g / g + 8, dims j*8 + 2tg, +1
+  uint32_t o[HW / 8][2] = {};  // half2: row g / g + 8, dims wd * HW + j*8 + 2tg, +1
   float m[2] = {-1e30f, -1e30f}, l[2] = {0, 0};
   const float scale = GEM ? 1.f : HD == 128 ? 0.08838834764831845f : 0.0625f;  // 1 / sqrt(HD)
   const uint32_t qpa = p0 + r0 + g, qpb = qpa + 8;
@@ -1384,10 +1389,22 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
       for (int j = 0; j < KT / 8; j++) {
         s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0;
 #pragma unroll
-        for (int kc = 0; kc < HD / 16; kc += 2) {
-          uint32_t kb[4]; ldsm4(kb, Ks + (j * 8 + rr) * RS + kc * 16 + mi * 8);
+        for (int kc = 0; kc < HW / 16; kc += 2) {
+          uint32_t kb[4]; ldsm4(kb, Ks + (j * 8 + rr) * RS + wd * HW + kc * 16 + mi * 8);
           mma_f16(s[j], qa[kc], kb); mma_f16(s[j], qa[kc + 1], kb + 2);
         }
+      }
+      if constexpr (DS == 2) {  // add the partner's partial scores (a + b == b + a: both warps get the same S)
+        float* sx = (float*)(asm_ + attn_smem<HD, KT>());  // [warp][KT / 2][32 lanes]
+#pragma unroll
+        for (int j = 0; j < KT / 8; j++)
+#pragma unroll
+          for (int e = 0; e < 4; e++) sx[(warp * (KT / 2) + j * 4 + e) * 32 + lane] = s[j][e];
+        asm volatile("bar.sync %0, 64;" :: "r"(1 + wq));  // the pair only (other warps may skip this tile)
+#pragma unroll
+        for (int j = 0; j < KT / 8; j++)
+#pragma unroll
+          for (int e = 0; e < 4; e++) s[j][e] += sx[((warp ^ 1) * (KT / 2) + j * 4 + e) * 32 + lane];
       }
       float mx[2] = {-1e30f, -1e30f};
       const bool full = k0 + KT <= qpa + 1 && (!WIN || qpb < k0 + WIN);  // no masking in this tile for rows a and b
@@ -1407,7 +1424,7 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
 #pragma unroll
       {
         const __half2 ca = __float2half2_rn(cf[0]), cb = __float2half2_rn(cf[1]);
-        for (int j = 0; j < HD / 8; j++) { *(__half2*)&o[j][0] = __hmul2(*(__half2*)&o[j][0], ca); *(__half2*)&o[j][1] = __hmul2(*(__half2*)&o[j][1], cb); }
+        for (int j = 0; j < HW / 8; j++) { *(__half2*)&o[j][0] = __hmul2(*(__half2*)&o[j][0], ca); *(__half2*)&o[j][1] = __hmul2(*(__half2*)&o[j][1], cb); }
       }
       uint32_t pa[KT / 16][4];  // P as A fragments: chunks of 16 keys
 #pragma unroll
@@ -1423,9 +1440,9 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
 #pragma unroll
       for (int kc = 0; kc < KT / 16; kc++)
 #pragma unroll
-        for (int nd = 0; nd < HD / 16; nd++) {  // dims nd*16 .. +15 = n-tiles 2nd, 2nd+1
+        for (int nd = 0; nd < HW / 16; nd++) {  // dims nd*16 .. +15 = n-tiles 2nd, 2nd+1
           uint32_t b0, b1, b2, b3;
-          const __half* vp = Vs + (kc * 16 + (mi & 1) * 8 + rr) * RS + nd * 16 + (mi >> 1) * 8;
+          const __half* vp = Vs + (kc * 16 + (mi & 1) * 8 + rr) * RS + wd * HW + nd * 16 + (mi >> 1) * 8;
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((uint32_t)__cvta_generic_to_shared(vp)));
           uint32_t bb0[2] = {b0, b1}, bb1[2] = {b2, b3};
           mma_h16(o[2 * nd], pa[kc], bb0); mma_h16(o[2 * nd + 1], pa[kc], bb1);
@@ -1438,8 +1455,8 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
   float* O = ptr<float>(pc.a[5]);
   const uint32_t ra = r0 + g, rb = ra + 8;
 #pragma unroll
-  for (int j = 0; j < HD / 8; j++) {
-    int d = j * 8 + tg * 2;
+  for (int j = 0; j < HW / 8; j++) {
+    int d = wd * HW + j * 8 + tg * 2;
     const float2 fa = __half22float2(*(__half2*)&o[j][0]), fb = __half22float2(*(__half2*)&o[j][1]);
     float2 ya = make_float2(fa.x / l[0], fa.y / l[0]), yb = make_float2(fb.x / l[1], fb.y / l[1]);
     if constexpr (QS == 2 * HD) {  // gated (Qwen3.5): y / (1 + exp(-gate)), gate after the head's q in the q buffer

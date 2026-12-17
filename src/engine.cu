@@ -503,6 +503,12 @@ struct Engine {
       AP3(1) AP3(2) AP3(4) AP3(8)
 #undef AP3
       if (ap && !getenv("OURS_PF_DECATT")) reg("pfattn_s", ap, 32 * G, attn_smem<256, 32>());
+      // full-attention layers (head dim 512): 2 warps per head (256 dims each), at most 4 heads per block, 16-key tiles
+      const void* af2 = nullptr; const uint32_t GB = std::min(G, 4u); size_t sm = 0;
+#define AP4(GG) if (GB == GG) { af2 = kv8 ? (const void*)k_attn_prefill<GG, true, 512, 512, 16, 1, true, 2> : (const void*)k_attn_prefill<GG, false, 512, 512, 16, 1, true, 2>; sm = attn_smem_ds<512, 16, GG, 2>(); }
+      AP4(1) AP4(2) AP4(4)
+#undef AP4
+      if (af2 && !getenv("OURS_PF_DECATT") && !getenv("OURS_PF_DECATT_F")) { reg("pfattn_f", af2, 64 * GB, sm); pfsub = G / GB; }
     }
     reg("norm_add", (const void*)k_norm_add, 256); reg("ple_comb", (const void*)k_ple_comb, 256); reg("softcap", (const void*)k_softcap, 256);
     reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 256); reg("quant_rows", (const void*)k_quant_rows, 256);
@@ -520,6 +526,7 @@ struct Engine {
   }
   uint32_t attn_mc = 0, SMAX = SPLITS;  // split attention: max chunk, splits launched
   uint32_t pfrows = 16 * AWT;  // prompt attention: query rows per block
+  uint32_t pfsub = 1;  // Gemma full-attention prompt kernel: blocks per KV head (query-head groups)
 
   // ---- Prefill: the prompt in micro-batches of up to UB tokens, tensor-core GEMMs ----
   static constexpr uint32_t UB = 512, VMAX = 64, LOGROWS = 64;  // VMAX: attention rows per launch (partials buffer)
@@ -942,9 +949,11 @@ struct Engine {
     PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = y.kk; r.a[6] = y.vv; r.a[8] = y.swa ? rope_s : rope_a;
     r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = 1 | 2 | 8 | (mode == 2 ? 4 : 0) | cur_slot << 8; r.f0 = eps; r.f1 = 1.0f;
     dispatch(y.swa ? "qk_rope_s" : "qk_rope_f", y.haskv ? NH + 2 * NKV : NH, r, T);  // KV-sharing layers: queries only
-    if (y.swa && mode == 1 && (T > 16 || pfx) && !exact && P.count("pfattn_s")) {  // prompt pieces, window layers: the tensor-core kernel
-      PC a{}; a.a[0] = PQ; a.a[1] = y.kk; a.a[2] = y.vv; a.a[4] = cur_slot; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = T; memcpy(&a.f0, &SWA, 4);
-      dispatch("pfattn_s", NKV, a, (T + 15) / 16);
+    const std::string pk = y.swa ? "pfattn_s" : "pfattn_f";
+    if (mode == 1 && (T > 16 || pfx) && !exact && P.count(pk)) {  // prompt pieces: the tensor-core kernels
+      PC a{}; a.a[0] = PQ; a.a[1] = y.kk; a.a[2] = y.vv; a.a[4] = cur_slot; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = T;
+      const uint32_t w = y.swa ? SWA : 0; memcpy(&a.f0, &w, 4);
+      dispatch(pk, y.swa ? NKV : NKV * pfsub, a, (T + 15) / 16);
       quant_rows(PATT, 0, NH * y.hd, T);
     } else for (uint32_t c0 = 0; c0 < T; c0 += VMAX) gemma_attn(y, std::min(VMAX, T - c0), mode, c0);  // (decode, verify, VMAX-row prompt pieces)
     mm(y.o, T, PT);
