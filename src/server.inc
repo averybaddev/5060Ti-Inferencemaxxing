@@ -151,7 +151,7 @@ static int serve(Engine& e, int argc, char** argv) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
     else if (k == "--draft") draft = v; else if (k == "--alias") alias = v;
-    else if (k == "--parallel" || k == "--kv-pool") {}  // read at load (main)
+    else if (k == "--parallel" || k == "--kv-pool" || k == "--mtp") {}  // read at load (main)
     else if (k == "--mmproj") die("--mmproj: image input is not supported by this engine");
     else if (k == "--mmproj-threads" || k == "--image-min-tokens" || k == "--image-max-tokens") {}  // only mean something with --mmproj
     else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());

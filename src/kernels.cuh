@@ -7,7 +7,7 @@
 #include <cuda_fp16.h>
 
 struct PC { uint64_t a[9]; uint32_t u0, u1, u2, u3; float f0, f1; };
-constexpr uint32_t GGML_F32 = 0, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_Q1_0 = 41, GGML_Q2_0 = 42;
+constexpr uint32_t GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q8_0 = 8, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_Q1_0 = 41, GGML_Q2_0 = 42;
 
 template <class T> __device__ __forceinline__ T* ptr(uint64_t a) { return reinterpret_cast<T*>(a); }
 __device__ __forceinline__ void pdl_trigger() { cudaTriggerProgrammaticLaunchCompletion(); }
@@ -47,9 +47,10 @@ __global__ void __launch_bounds__(256) k_embed(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t D = pc.u2, y = blockIdx.x;
   const uint32_t* st = ptr<uint32_t>(pc.a[7]);
-  const uint32_t row = pc.u0 == 2 ? c_rt[3 * y] : pc.u0 == 1 ? st[2 + st[1] + y] : st[0];  // 2: multi-pass row table
+  const uint32_t row = pc.u0 == 3 ? ptr<const uint32_t>(pc.a[4])[0] : pc.u0 == 2 ? c_rt[3 * y] : pc.u0 == 1 ? st[2 + st[1] + y] : st[0];  // 2: multi-pass row table, 3: the token at a4
   float* X = ptr<float>(pc.a[3]) + (size_t)D * y;
   const uint8_t* Q = ptr<uint8_t>(pc.a[0]); const uint8_t* S = ptr<uint8_t>(pc.a[1]);
+  const float SC = pc.f1 != 0.f ? pc.f1 : 1.f;  // f1: scale (Gemma: sqrt(d))
   for (uint32_t e = threadIdx.x; e < D; e += 256) {
     uint32_t b = e >> 8, yy = e & 255; size_t blk = (size_t)row * (D / 256) + b;
     if constexpr (TY == GGML_Q3_K) {
@@ -71,7 +72,7 @@ __global__ void __launch_bounds__(256) k_embed(PC pc) {
       uint32_t src = Q[(qi + (g & 1)) * 16 + t], qh = Q[(qi + 2) * 16 + t];
       uint32_t q = ((g < 2 ? src : src >> 4) & 0xF) | (((qh >> (2 * g)) & 3) << 4);
       int s = (int8_t)S[blk * 16 + 8 * n + lh + 2 * g];
-      X[e] = h2f(ptr<uint16_t>(pc.a[2])[blk]) * s * ((int)q - 32);
+      X[e] = h2f(ptr<uint16_t>(pc.a[2])[blk]) * s * ((int)q - 32) * SC;
     } else {
       uint32_t j = yy >> 6, r = yy & 63, l = r & 31, t = l & 15;
       uint32_t byte = Q[(blk * 8 + 2 * j + (l >> 4)) * 16 + t], q = (r < 32 ? byte : byte >> 4) & 0xF;
@@ -113,6 +114,11 @@ static __global__ void __launch_bounds__(256) k_quant(PC pc) {
     if (g < K / 32) v *= rsqrtf(t / K + pc.f0) * G[g * 32 + lane];
   }
   if (g >= K / 32) return;
+  if (pc.a[6]) {  // a6: second input, v = silu(v) * u (u3 bit 0: gelu; u3 >> 1: u's row stride, 0: K), as k_quant_rows
+    const uint32_t us = pc.u3 >> 1 ? pc.u3 >> 1 : K; const float u = ptr<const float>(pc.a[6])[(size_t)y * us + g * 32 + lane];
+    v = ((pc.u3 & 1) ? 0.5f * v * (1.f + tanhf(fminf(fmaxf(0.7978845608028654f * (v + 0.044715f * v * v * v), -15.f), 15.f))) : v / (1.f + expf(-v))) * u;
+  }
+  if (pc.a[8]) ptr<float>(pc.a[8])[(size_t)y * K + g * 32 + lane] = v;  // a8: also the float rows
   quant32(v, lane, ptr<int8_t>(pc.a[0]) + (size_t)y * K, ptr<float>(pc.a[1]) + (size_t)y * (K / 32), ptr<float>(pc.a[2]) + (size_t)y * (K / 16), g * 32 + lane);
 }
 
@@ -130,7 +136,9 @@ static __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
     }
     __syncthreads();
   }
-  const float* U = pc.a[6] ? ptr<float>(pc.a[6]) + (size_t)y * K : nullptr;
+  // u3 bit 0: gelu(x) * u (tanh form, as ggml) instead of silu; u3 >> 1: u's row stride in floats (0: K; Gemma's per-layer input slices)
+  const bool gelu = pc.u3 & 1; const uint32_t us = pc.u3 >> 1 ? pc.u3 >> 1 : K;
+  const float* U = pc.a[6] ? ptr<float>(pc.a[6]) + (size_t)y * us : nullptr;
   __shared__ float red[8];
   float sc = 1.f;
   if (G) {
@@ -147,8 +155,14 @@ static __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       uint32_t g = g0 + 8 * j, i = g * 32 + lane; v[j] = 0;
-      if (g < K / 32) { v[j] = X[i]; if (G) v[j] *= sc * G[i]; if (U) v[j] = v[j] / (1.f + expf(-v[j])) * U[i]; }
+      if (g < K / 32) {
+        v[j] = X[i]; if (G) v[j] *= sc * G[i];
+        if (U) v[j] = (gelu ? 0.5f * v[j] * (1.f + tanhf(fminf(fmaxf(0.7978845608028654f * (v[j] + 0.044715f * v[j] * v[j] * v[j]), -15.f), 15.f))) : v[j] / (1.f + expf(-v[j]))) * U[i];
+      }
     }
+    if (!pc.u2 && pc.a[8])  // a8 (no split-K partials): also the float rows (the final norm's output: the MTP drafter's input)
+#pragma unroll
+      for (int j = 0; j < 8; j++) { uint32_t g = g0 + 8 * j; if (g < K / 32) ptr<float>(pc.a[8])[(size_t)y * K + g * 32 + lane] = v[j]; }
 #pragma unroll
     for (int j = 0; j < 8; j++) { uint32_t g = g0 + 8 * j; if (g < K / 32) quant32(v[j], lane, x8, xd, xs, g * 32 + lane); }
   }
@@ -168,14 +182,16 @@ static __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
 // this kernel exists while k_quant writes x8 (seen as wrong logits). griddepcontrol.wait makes plain loads see the writes.
 // Q3_K: unit = 48 B (hmask, qs of half 0, qs of half 1: 128 weights) + 16 B header; Q1_0: unit = one block (16 B of bits,
 // 128 weights) + f16 d; Q2_0: unit = one block (16 B, 64 weights) + f16 d.
-__host__ __device__ constexpr int mv_units(int ty) { return ty == GGML_Q4_K ? 8 : ty == GGML_Q6_K ? 4 : ty == GGML_Q3_K ? 2 : ty == GGML_Q1_0 ? 2 : 4; }  // units per 256 weights
-__host__ __device__ constexpr int mv_loads(int ty) { return ty == GGML_Q4_K ? 2 : ty == GGML_Q6_K || ty == GGML_Q3_K ? 4 : 1; }   // uint4 loads per unit
+__host__ __device__ constexpr int mv_units(int ty) { return ty == GGML_Q4_K || ty == GGML_Q4_0 || ty == GGML_Q8_0 ? 8 : ty == GGML_Q6_K ? 4 : ty == GGML_Q3_K ? 2 : ty == GGML_Q1_0 ? 2 : 4; }  // units per 256 weights
+__host__ __device__ constexpr int mv_loads(int ty) { return ty == GGML_Q4_K || ty == GGML_Q8_0 ? 2 : ty == GGML_Q6_K || ty == GGML_Q3_K ? 4 : 1; }   // uint4 loads per unit
 // Weight loads of one unit (u-th unit of a row; blk = 256-block index of row, U units per 256).
 template <int TY>
 __device__ __forceinline__ void lowbit_load(uint4* w, uint16_t& dd, uint64_t q, uint64_t h, size_t row, uint32_t NB, int u) {
   if constexpr (TY == GGML_Q3_K) {
     const size_t blk = row * NB + u / 2; const uint4* Q = ptr<const uint4>(q) + (blk * 2 + u % 2) * 3;
     w[0] = __ldcs(Q); w[1] = __ldcs(Q + 1); w[2] = __ldcs(Q + 2); w[3] = __ldg(ptr<const uint4>(h) + blk);
+  } else if constexpr (TY == GGML_Q8_0) {  // a block = 32 int8 (two uint4) + f16 d
+    const size_t b = row * NB * mv_units(TY) + u; w[0] = __ldcs(ptr<const uint4>(q) + 2 * b); w[1] = __ldcs(ptr<const uint4>(q) + 2 * b + 1); dd = __ldg(ptr<const uint16_t>(h) + b);
   } else {
     const size_t b = row * NB * mv_units(TY) + u; w[0] = __ldcs(ptr<const uint4>(q) + b); dd = __ldg(ptr<const uint16_t>(h) + b);
   }
@@ -208,6 +224,17 @@ __device__ __forceinline__ float lowbit_dot(const uint4* w, uint16_t dd, int b, 
       t += 2.f * xd[p / 32] * s1 - (xs[p / 16] + xs[p / 16 + 1]);
     }
     return h2f(dd) * t;
+  } else if constexpr (TY == GGML_Q8_0) {  // w = d q, 32 positions
+    const int p = b * 256 + 32 * ui; const int4 x0 = *(const int4*)(x8 + p), x1 = *(const int4*)(x8 + p + 16); int s1 = 0;
+#pragma unroll
+    for (int c = 0; c < 4; c++) { s1 = __dp4a((int)wd(w[0], c), i4(x0, c), s1); s1 = __dp4a((int)wd(w[1], c), i4(x1, c), s1); }
+    return h2f(dd) * xd[p / 32] * s1;
+  } else if constexpr (TY == GGML_Q4_0) {  // w = d (q - 8), 32 positions (GGUF layout: byte j = positions j (low), j + 16 (high))
+    const uint4 q = w[0]; const int p = b * 256 + 32 * ui;
+    const int4 x0 = *(const int4*)(x8 + p), x1 = *(const int4*)(x8 + p + 16); int s1 = 0;
+#pragma unroll
+    for (int c = 0; c < 4; c++) { s1 = __dp4a((int)(wd(q, c) & 0x0F0F0F0Fu), i4(x0, c), s1); s1 = __dp4a((int)((wd(q, c) >> 4) & 0x0F0F0F0Fu), i4(x1, c), s1); }
+    return h2f(dd) * (xd[p / 32] * s1 - 8.f * (xs[p / 16] + xs[p / 16 + 1]));
   } else {  // Q2_0: w = d (q - 1), 64 positions; repacked: byte i, pair k of word c = position 16c + 4k + i
     const uint4 q = w[0]; float t = 0;
 #pragma unroll
@@ -233,7 +260,7 @@ __host__ __device__ constexpr int mv_rows(int ty, int K, int nm) {  // rows per 
 
 template <int TY, int MODE, int K, int MV_WARPS>
 __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
-  constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE == 2 ? 2 : 1, LD = mv_loads(TY);
+  constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE >= 2 ? 2 : 1, LD = mv_loads(TY);
   // TP (Q1_0): a row's units padded to whole warps, so a lane holds the same units of every row and its x loads are
   // shared by all of them (at K = 5120 / 6144 / 17408 lanes straddled rows: x re-read per row, half speed)
   constexpr bool PAD = TY == GGML_Q1_0;  // Q2_0 measured slower this way (Ternary-Bonsai-8B -1.3%)
@@ -247,7 +274,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   for (int i = 0; i < IT; i++) {
     int t = lane + 32 * i, m = t / (R * TP), r = (t / TP) % R, u = t % TP; if (t >= NT || u >= TU || !active) continue;
     size_t blk = (size_t)min(rg * R + r, rows - 1) * NB + u / U;
-    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], min(rg * R + r, rows - 1), NB, u); continue; }
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], min(rg * R + r, rows - 1), NB, u); continue; }
     if (TY == GGML_Q4_K) {
       const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint4* H = ptr<const uint4>(m ? pc.a[3] : pc.a[1]);
       w[i][0] = __ldcs(Q + blk * 8 + u % U); w[i][1] = __ldg(H + blk);
@@ -283,7 +310,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   for (int i = 0; i < IT; i++) {
     int t = lane + 32 * i, m = t / (R * TP), r = (t / TP) % R, u = t % TP, b = u / U, ui = u % U; if (t >= NT || u >= TU) continue;
     float v;
-    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) v = lowbit_dot<TY>(w[i], dd[i], b, ui, x8, xd, xs);
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) v = lowbit_dot<TY>(w[i], dd[i], b, ui, x8, xd, xs);
     else if (TY == GGML_Q4_K) {
       int j = ui >> 1, base = b * 256 + 64 * j + 16 * (ui & 1);
       const uint4 h = w[i][1], q = w[i][0];
@@ -317,6 +344,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   for (int r = 0; r < R; r++) {
     float v = warp_sum(acc[r]);
     if (MODE == 2) { float u2 = warp_sum(acc[R + r]); v = v / (1.f + expf(-v)) * u2; }
+    if (MODE == 3) { float u2 = warp_sum(acc[R + r]); v = 0.5f * v * (1.f + tanhf(fminf(fmaxf(0.7978845608028654f * (v + 0.044715f * v * v * v), -15.f), 15.f))) * u2; }  // Gemma: gelu(W x) * (W2 x)
     uint32_t row = rg * R + r;
     if (lane == 0 && row < rows) O[row] = MODE == 1 ? O[row] + v : v;
   }
@@ -328,7 +356,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
 constexpr int MVB_NC = 8;
 template <int TY, int MODE, int K, int MV_WARPS>
 __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
-  constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE == 2 ? 2 : 1, LD = mv_loads(TY);
+  constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE >= 2 ? 2 : 1, LD = mv_loads(TY);
   constexpr int NT = NM * TU, IT = (NT + 31) / 32;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const uint32_t rows = pc.u0, row = blockIdx.x * MV_WARPS + warp, nc = pc.u2, ldo = pc.u3;
@@ -340,7 +368,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
     int t = lane + 32 * i; if (t >= NT || !active) continue;
     int m = t / TU, u = t % TU;
     size_t blk = (size_t)row * NB + u / U;
-    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], row, NB, u); continue; }
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], row, NB, u); continue; }
     if (TY == GGML_Q4_K) {
       const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint4* H = ptr<const uint4>(m ? pc.a[3] : pc.a[1]);
       w[i][0] = __ldcs(Q + blk * 8 + u % U); w[i][1] = __ldg(H + blk);
@@ -360,7 +388,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
   for (int i = 0; i < IT; i++) {
     int t = lane + 32 * i; if (t >= NT) continue;
     int m = t / TU, u = t % TU, b = u / U, ui = u % U;
-    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0) {
+    if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) {
 #pragma unroll
       for (int c = 0; c < MVB_NC; c++) {
         if (c >= nc) break;
@@ -418,6 +446,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
     if (c >= nc) break;
     float v = warp_sum(acc[c][0]);
     if (MODE == 2) { float u2 = warp_sum(acc[c][NM - 1]); v = v / (1.f + expf(-v)) * u2; }
+    if (MODE == 3) { float u2 = warp_sum(acc[c][NM - 1]); v = 0.5f * v * (1.f + tanhf(fminf(fmaxf(0.7978845608028654f * (v + 0.044715f * v * v * v), -15.f), 15.f))) * u2; }
     if (lane == 0) { float* o = O + (size_t)c * ldo + row; *o = MODE == 1 ? *o + v : v; }
   }
 }
@@ -532,8 +561,14 @@ __global__ void __launch_bounds__(HD) k_qk_rope(PC pc) {
   const bool multi = pc.u3 & 4;  // u3 bit 2: rows of different sequences (row table); else slot u3 >> 8, positions state[1] + row
   const uint32_t pos = multi ? c_rt[3 * tr + 1] : ptr<uint32_t>(pc.a[7])[1] + tr, cl = kvcell(multi ? c_rt[3 * tr + 2] : (pc.u3 >> 8) & 0xFF, pos);
   if (h >= NH + NKV) {
-    uint32_t kv = h - NH - NKV;
-    kvstore<HD, KV8>(pc.a[6], ctx, NKV, (size_t)kv * ctx + cl, d, ptr<float>(pc.a[2])[(tr * NKV + kv) * HD + d]);
+    uint32_t kv = h - NH - NKV; float y = ptr<float>(pc.a[2])[(tr * NKV + kv) * HD + d];
+    if (pc.u3 & 8) {  // u3 bit 3: RMS norm of V without weight (Gemma 4)
+      float ss = warp_sum(y * y); if ((d & 31) == 0) red[d >> 5] = ss;
+      __syncthreads();
+      float tot = 0; for (int w = 0; w < HD / 32; w++) tot += red[w];
+      y *= rsqrtf(tot / HD + pc.f0);
+    }
+    kvstore<HD, KV8>(pc.a[6], ctx, NKV, (size_t)kv * ctx + cl, d, y);
     return;
   }
   const bool isq = h < NH;
@@ -579,18 +614,23 @@ __device__ __forceinline__ void kv8dims(uint64_t base, uint32_t ctx, uint32_t nk
   sc = __half2float(ptr<const __half>(base + (uint64_t)nkvh * ctx * HD)[row * (HD / 32) + i / 4]);
 }
 
-// HD 256 (Qwen3.5): 32 lanes per position; QS = q floats per head (2 HD: gated attention, [q | gate] per head)
-template <int G, bool KV8, int HD = 128, int QS = HD>
+// HD 256 (Qwen3.5): 32 lanes per position; QS = q floats per head (2 HD: gated attention, [q | gate] per head). HD 512
+// (Gemma 4 full layers): 32 lanes per position, two 8-dim pieces each. GEM (Gemma 4): no score scale (q and k are
+// RMS-normed), f0 (bits) = sliding window (0: none), u3 bit 30: keys before the row's own position only (MTP drafter).
+template <int G, bool KV8, int HD = 128, int QS = HD, bool GEM = false>
 __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   pdl_trigger(); pdl_wait();
-  constexpr int LP = HD / 8, PP = 256 / LP;  // lanes per position (8 dims each), positions in flight
+  constexpr int LP = HD / 8 > 32 ? 32 : HD / 8, NPC = HD / 8 / LP, PP = 256 / LP;  // lanes per position, 8-dim pieces per lane, positions in flight
   extern __shared__ float sc[];  // [G][u3]
   __shared__ float4 qv[G][HD / 4];
   // u3: max chunk (low 16 bits), slot (bits 16..23), bit 31: rows of different sequences (row table: position, slot)
   const uint32_t NH = pc.u1, NKV = pc.u2, ctx = pc.u0, MC = pc.u3 & 0xFFFF, tid = threadIdx.x;
   const uint32_t kvh = blockIdx.x % NKV, split = blockIdx.x / NKV, t = blockIdx.y; const bool multi = pc.u3 >> 31;
   const uint32_t sl = multi ? c_rt[3 * t + 2] : (pc.u3 >> 16) & 0xFF;
-  const uint32_t n = (multi ? c_rt[3 * t + 1] : ptr<uint32_t>(pc.a[7])[1] + (uint32_t)pc.a[8] + t) + 1, chunk = min(max((n + SPLITS - 1) / SPLITS, MINCH), MC), p0 = split * chunk, p1 = min(n, p0 + chunk);
+  const uint32_t nq = (multi ? c_rt[3 * t + 1] : ptr<uint32_t>(pc.a[7])[1] + (uint32_t)pc.a[8] + t) + 1;
+  const uint32_t WIN = GEM ? __float_as_uint(pc.f0) : 0u, ps = WIN && nq > WIN ? nq - WIN : 0u, n = GEM && (pc.u3 >> 30 & 1) ? nq - 1 : nq;
+  // Gemma: smaller chunks (a 512-position window spreads over all 16 splits instead of 6)
+  const uint32_t chunk = min(max((n - ps + SPLITS - 1) / SPLITS, GEM ? 32u : MINCH), MC), p0 = ps + split * chunk, p1 = min(n, p0 + chunk);
   float* O = ptr<float>(pc.a[3]); float* ML = ptr<float>(pc.a[4]);
   const uint32_t S = gridDim.x / NKV, hbase = (t * S + split) * NH + kvh * G;  // S splits (16, more for long sequences)
   if (p0 >= p1) { if (tid < G) { ML[(hbase + tid) * 2] = -1e30f; ML[(hbase + tid) * 2 + 1] = 0; } return; }
@@ -600,19 +640,24 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
   for (uint32_t i = tid; i <= ((p1 - 1) >> 8) - pg0; i += 256) ptl[i] = c_pt[sl * c_npmax + pg0 + i] << 8;
   __syncthreads();
   const uint32_t g = tid / LP, l = tid % LP;
-  for (uint32_t pb = p0; pb < p1; pb += PP) {  // LP lanes per position, 8 dims each; whole warps iterate (shuffles below)
+  for (uint32_t pb = p0; pb < p1; pb += PP) {  // LP lanes per position, 8 dims per piece; whole warps iterate (shuffles below)
     const uint32_t p = pb + g; const bool ok = p < p1;
-    float kf[8], ks = 0; if (ok) kv8dims<KV8, HD>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + (ptl[(p >> 8) - pg0] | (p & 255)), l, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
     float s[G];
 #pragma unroll
-    for (int hh = 0; hh < G; hh++) {
-      float4 a = qv[hh][2 * l], b = qv[hh][2 * l + 1];
-      s[hh] = (kf[0] * a.x + kf[1] * a.y + kf[2] * a.z + kf[3] * a.w + kf[4] * b.x + kf[5] * b.y + kf[6] * b.z + kf[7] * b.w) * ks;
+    for (int j = 0; j < NPC; j++) {
+      const uint32_t pi = l + j * LP;
+      float kf[8], ks = 0; if (ok) kv8dims<KV8, HD>(pc.a[1], ctx, NKV, (size_t)kvh * ctx + (ptl[(p >> 8) - pg0] | (p & 255)), pi, kf, ks); else for (int e = 0; e < 8; e++) kf[e] = 0;
+#pragma unroll
+      for (int hh = 0; hh < G; hh++) {
+        float4 a = qv[hh][2 * pi], b = qv[hh][2 * pi + 1];
+        const float v = (kf[0] * a.x + kf[1] * a.y + kf[2] * a.z + kf[3] * a.w + kf[4] * b.x + kf[5] * b.y + kf[6] * b.z + kf[7] * b.w) * ks;
+        if (j == 0) s[hh] = v; else s[hh] += v;
+      }
     }
 #pragma unroll
     for (int hh = 0; hh < G; hh++) {
       float v = s[hh]; for (int o = LP / 2; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-      if (l == 0 && ok) sc[hh * MC + p - p0] = v * rsqrtf((float)HD);
+      if (l == 0 && ok) sc[hh * MC + p - p0] = GEM ? v : v * rsqrtf((float)HD);
     }
   }
   __syncthreads();
@@ -625,22 +670,27 @@ __global__ void __launch_bounds__(256) k_attn_split(PC pc) {
     if (lane == 0) { ML[(hbase + w) * 2] = m; ML[(hbase + w) * 2 + 1] = sum; }
   }
   __syncthreads();
-  const uint32_t c = tid / PP, r = tid % PP;  // dims 8c..8c+7 of rows p0 + r, p0 + r + PP, ...
-  float o[G][8];
+  const uint32_t c = tid / PP, r = tid % PP;  // pieces c (+ LP) of rows p0 + r, p0 + r + PP, ...
+  float o[G][8 * NPC];
 #pragma unroll
-  for (int hh = 0; hh < G; hh++) for (int e = 0; e < 8; e++) o[hh][e] = 0;
+  for (int hh = 0; hh < G; hh++) for (int e = 0; e < 8 * NPC; e++) o[hh][e] = 0;
   for (uint32_t p = p0 + r; p < p1; p += PP) {
-    float vf[8], vs; kv8dims<KV8, HD>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + (ptl[(p >> 8) - pg0] | (p & 255)), c, vf, vs);
 #pragma unroll
-    for (int hh = 0; hh < G; hh++) { float wgt = sc[hh * MC + p - p0] * vs; for (int e = 0; e < 8; e++) o[hh][e] += wgt * vf[e]; }
+    for (int j = 0; j < NPC; j++) {
+      float vf[8], vs; kv8dims<KV8, HD>(pc.a[2], ctx, NKV, (size_t)kvh * ctx + (ptl[(p >> 8) - pg0] | (p & 255)), c + j * LP, vf, vs);
+#pragma unroll
+      for (int hh = 0; hh < G; hh++) { float wgt = sc[hh * MC + p - p0] * vs; for (int e = 0; e < 8; e++) o[hh][8 * j + e] += wgt * vf[e]; }
+    }
   }
 #pragma unroll
   for (int hh = 0; hh < G; hh++) {
-    for (int e = 0; e < 8; e++) for (int of = PP / 2; of; of >>= 1) o[hh][e] += __shfl_xor_sync(~0u, o[hh][e], of);
-    if (r == 0) {
-      float4* dst = ptr<float4>(pc.a[3]) + (size_t)(hbase + hh) * (HD / 4) + 2 * c;
-      dst[0] = make_float4(o[hh][0], o[hh][1], o[hh][2], o[hh][3]); dst[1] = make_float4(o[hh][4], o[hh][5], o[hh][6], o[hh][7]);
-    }
+    for (int e = 0; e < 8 * NPC; e++) for (int of = PP / 2; of; of >>= 1) o[hh][e] += __shfl_xor_sync(~0u, o[hh][e], of);
+    if (r == 0)
+#pragma unroll
+      for (int j = 0; j < NPC; j++) {
+        float4* dst = ptr<float4>(pc.a[3]) + (size_t)(hbase + hh) * (HD / 4) + 2 * (c + j * LP);
+        dst[0] = make_float4(o[hh][8 * j], o[hh][8 * j + 1], o[hh][8 * j + 2], o[hh][8 * j + 3]); dst[1] = make_float4(o[hh][8 * j + 4], o[hh][8 * j + 5], o[hh][8 * j + 6], o[hh][8 * j + 7]);
+      }
   }
 }
 
@@ -873,6 +923,50 @@ static __global__ void __launch_bounds__(1024) k_argmax(PC pc) {
   }
 }
 
+// ---- Gemma 4 pieces ----
+// Post-norm residual: row t (block x): x[t] += RMSNorm(p[t]) * w, then x[t] *= f1 (f1 = 0: no scale). a0 x [T][u0], a1 p, a2 w; f0 eps.
+static __global__ void __launch_bounds__(256) k_norm_add(PC pc) {
+  pdl_trigger(); pdl_wait();
+  __shared__ float red[8];
+  const uint32_t D = pc.u0, t = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  float* X = ptr<float>(pc.a[0]) + (size_t)D * t; const float* P = ptr<const float>(pc.a[1]) + (size_t)D * t; const float* W = ptr<const float>(pc.a[2]);
+  float ss = 0; for (uint32_t i = threadIdx.x; i < D; i += 256) { float v = P[i]; ss += v * v; }
+  ss = warp_sum(ss); if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float tot = 0; for (int w = 0; w < 8; w++) tot += red[w];
+  const float sc = rsqrtf(tot / D + pc.f0);
+  float s2 = 0;
+  for (uint32_t i = threadIdx.x; i < D; i += 256) { float y = X[i] + P[i] * sc * W[i]; y = pc.f1 != 0.f ? y * pc.f1 : y; X[i] = y; s2 += y * y; }
+  if (!pc.a[3]) return;
+  // a3 != 0: then quantize the new row (as k_quant_rows) for the next matvec: a3 x8, a4 xd, a5 xs16 [T][..], a6 its norm weight (0: none)
+  __shared__ float red2[8];
+  s2 = warp_sum(s2); if (lane == 0) red2[warp] = s2;
+  __syncthreads();
+  const float* W2 = ptr<const float>(pc.a[6]); float t2 = 0; for (int w = 0; w < 8; w++) t2 += red2[w];
+  const float sc2 = W2 ? rsqrtf(t2 / D + pc.f0) : 1.f;
+  for (uint32_t g = warp; g < D / 32; g += 8) {
+    const uint32_t i = g * 32 + lane; const float v = W2 ? X[i] * sc2 * W2[i] : X[i];
+    quant32(v, lane, ptr<int8_t>(pc.a[3]) + (size_t)t * D, ptr<float>(pc.a[4]) + (size_t)t * (D / 32), ptr<float>(pc.a[5]) + (size_t)t * (D / 16), i);
+  }
+}
+// Per-layer inputs, slice l (block x) of row t (block y), 256 values: p = RMSNorm(p) * w / sqrt(2) + raw (eps f0 = eps * d:
+// llama.cpp folds the projection's 1/sqrt(d) into it). a0 p [T][L][256] (in place), a1 norm weight [256], a2 raw [T][L][256]; u0 L.
+static __global__ void __launch_bounds__(256) k_ple_comb(PC pc) {
+  pdl_trigger(); pdl_wait();
+  __shared__ float red[8];
+  const uint32_t i = threadIdx.x, o = (blockIdx.y * pc.u0 + blockIdx.x) * 256 + i;
+  float* P = ptr<float>(pc.a[0]); const float v = P[o];
+  float ss = warp_sum(v * v); if ((i & 31) == 0) red[i >> 5] = ss;
+  __syncthreads();
+  float tot = 0; for (int w = 0; w < 8; w++) tot += red[w];
+  P[o] = v * rsqrtf(tot / 256.f + pc.f0) * ptr<const float>(pc.a[1])[i] * 0.7071067811865476f + ptr<const float>(pc.a[2])[o];
+}
+// Final logit soft-capping: x = c tanh(x / c). a0 logits, u0 count, f0 c.
+static __global__ void __launch_bounds__(256) k_softcap(PC pc) {
+  pdl_trigger(); pdl_wait();
+  const uint32_t i = blockIdx.x * 256 + threadIdx.x; if (i >= pc.u0) return;
+  float* L = ptr<float>(pc.a[0]); L[i] = pc.f0 * tanhf(fminf(fmaxf(L[i] / pc.f0, -15.f), 15.f));
+}
 // ---- prefill GEMM on the tensor cores: out[t][row] (+)= sum_k W[row][k] x[t][k] ----
 // Weights: the matvec streams (Q4_K: a0 qs, a1 headers; Q6_K: a0 units, a1 scales, a2 d), unpacked per K step of 128 into
 // int8 rows in shared memory (Q4_K: nibbles 0..15, min term from the activation sums; Q6_K: q - 32). x: k_quant rows
@@ -1201,7 +1295,8 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) { __half2 h = __fl
 constexpr int AKT = 64, ARS = 136, AWT = 2;  // keys per tile; smem row stride in halves (272 B); 16-row groups per block
 template <int HD = 128, int KT = AKT> __host__ __device__ constexpr int attn_smem() { return 2 * 2 * KT * (HD + 8) * 2; }
 // HD 256 (Qwen3.5): QS = 2 HD (q | gate per head: the output is gated, as attn_merge does), KT 32 keys, WT 1 row group
-template <int G, bool KV8, int HD = 128, int QS = 128, int KT = AKT, int WT = AWT>
+// GEM (Gemma 4): no score scale (q, k RMS-normed), f0 (bits) = sliding window (0: none)
+template <int G, bool KV8, int HD = 128, int QS = 128, int KT = AKT, int WT = AWT, bool GEM = false>
 __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
   pdl_trigger(); pdl_wait();
   extern __shared__ __align__(16) uint8_t asm_[];
@@ -1235,7 +1330,9 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
     }
     asm volatile("cp.async.commit_group;");
   };
-  issue(0, 0);
+  const uint32_t WIN = GEM ? __float_as_uint(pc.f0) : 0u, qf = p0 + t0;  // window: the block's first row sees keys > qf - WIN
+  const uint32_t kst = WIN && qf + 1 > WIN ? (qf + 1 - WIN) / KT * KT : 0;
+  issue(kst, 0);
   // Q fragments: rows r0 + g (+8), 8 chunks of 16 dims
   uint32_t qa[HD / 16][4];
   {
@@ -1252,10 +1349,10 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
   // O accumulates in f16 (as llama.cpp does: f32 accumulation is half rate on GeForce); S = Q K^T stays f32
   uint32_t o[HD / 8][2] = {};  // half2: row g / g + 8, dims j*8 + 2tg, +1
   float m[2] = {-1e30f, -1e30f}, l[2] = {0, 0};
-  const float scale = HD == 128 ? 0.08838834764831845f : 0.0625f;  // 1 / sqrt(HD)
+  const float scale = GEM ? 1.f : HD == 128 ? 0.08838834764831845f : 0.0625f;  // 1 / sqrt(HD)
   const uint32_t qpa = p0 + r0 + g, qpb = qpa + 8;
   const int mi = lane >> 3, rr = lane & 7;
-  for (uint32_t k0 = 0, it = 0; k0 < nk; k0 += KT, it++) {
+  for (uint32_t k0 = kst, it = 0; k0 < nk; k0 += KT, it++) {
     const int b = it & 1;
     if (k0 + KT < nk) { issue(k0 + KT, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
     __syncthreads();
@@ -1273,13 +1370,13 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
         }
       }
       float mx[2] = {-1e30f, -1e30f};
-      const bool full = k0 + KT <= qpa + 1;  // no masking in this tile for row a (hence b)
+      const bool full = k0 + KT <= qpa + 1 && (!WIN || qpb < k0 + WIN);  // no masking in this tile for rows a and b
 #pragma unroll
       for (int j = 0; j < KT / 8; j++)
 #pragma unroll
         for (int e = 0; e < 4; e++) {
           uint32_t kp = k0 + j * 8 + tg * 2 + (e & 1), qp = e < 2 ? qpa : qpb;
-          float v = full || kp <= qp ? s[j][e] * scale : -1e30f; s[j][e] = v; mx[e >> 1] = fmaxf(mx[e >> 1], v);
+          float v = full || (kp <= qp && (!WIN || qp < kp + WIN)) ? s[j][e] * scale : -1e30f; s[j][e] = v; mx[e >> 1] = fmaxf(mx[e >> 1], v);
         }
       float cf[2];
 #pragma unroll
@@ -1296,6 +1393,9 @@ __global__ void __launch_bounds__(32 * G * WT) k_attn_prefill(PC pc) {
 #pragma unroll
       for (int j = 0; j < KT / 8; j++) {
         float p0_ = __expf(s[j][0] - m[0]), p1_ = __expf(s[j][1] - m[0]), p2_ = __expf(s[j][2] - m[1]), p3_ = __expf(s[j][3] - m[1]);
+        if constexpr (GEM) {  // a window can mask a whole tile of a row that has no key yet (m = -1e30): those are 0, not exp(0)
+          if (s[j][0] <= -1e29f) p0_ = 0; if (s[j][1] <= -1e29f) p1_ = 0; if (s[j][2] <= -1e29f) p2_ = 0; if (s[j][3] <= -1e29f) p3_ = 0;
+        }
         l[0] += p0_ + p1_; l[1] += p2_ + p3_;
         pa[j / 2][(j & 1) * 2] = pack_h2(p0_, p1_); pa[j / 2][(j & 1) * 2 + 1] = pack_h2(p2_, p3_);
       }
@@ -1505,27 +1605,29 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
 // from the repacked words (Q1_0: byte i, bit k of word c = position 32c + 4k + i; Q2_0: byte i, pair k of word c = 16c + 4k + i).
 // One k32 mma per 32 positions; t += c * x_scale per 32, then acc += d * t once per weight block (128 / 64 positions).
 // a0 bits, a1 f16 d per block, a3 x8, a4 xd (per 32), a6 out; same split-K contract as the other GEMMs.
-template <int TY> __host__ __device__ constexpr int lbws() { return TY == GGML_Q1_0 ? 16 : 32; }  // weight bytes per row per step
+template <int TY> __host__ __device__ constexpr int lbws() { return TY == GGML_Q1_0 ? 16 : TY == GGML_Q4_0 ? 64 : TY == GGML_Q8_0 ? 128 : 32; }  // weight bytes per row per step
 template <int TY, int BN> __host__ __device__ constexpr int lbstage() { return GBM * lbws<TY>() + BN * Q4XS + BN * 4 * 4; }
 __device__ __forceinline__ uint32_t q1pm(uint32_t w, int k) { return ~(((w >> k) & 0x01010101u) * 0xFEu); }  // bits k of 4 bytes -> +-1
 __device__ __forceinline__ uint32_t q2m1(uint32_t w, int k) { return ((((w >> (2 * k)) & 0x03030303u) | 0x80808080u) - 0x01010101u) ^ 0x80808080u; }
+__device__ __forceinline__ uint32_t q4m8(uint32_t w, int k) { return ((((w >> (4 * k)) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u; }  // nibbles k of 4 bytes - 8
 template <int TY, bool ADD, int BN, int MINB, bool GLU = false>  // GLU: fused gate (a0 / a1) + up (a2 / a8), as k_gemm_q4k
 __global__ void __launch_bounds__(256, MINB) k_gemm_lb(PC pc) {
-  constexpr int NT = BN / 16, WS = lbws<TY>(), STG = lbstage<TY, BN>(), BPS = TY == GGML_Q1_0 ? 1 : 2;  // weight blocks per step
+  constexpr int NT = BN / 16, WS = lbws<TY>(), STG = lbstage<TY, BN>(), BPS = TY == GGML_Q1_0 ? 1 : TY == GGML_Q4_0 || TY == GGML_Q8_0 ? 4 : 2;  // weight blocks per step
+  constexpr int UPB = TY == GGML_Q8_0 ? 2 : 1;  // 16-byte units per block
   pdl_trigger(); pdl_wait();
   extern __shared__ __align__(16) uint8_t gsm[];
-  __shared__ float DA[2][GBM][2];
+  __shared__ float DA[2][GBM][BPS];
   __shared__ float XDs[4][BN];  // x scale per 32, [kk][token]
   const uint32_t rows = pc.u0, T = pc.u1, ldo = pc.u2, K = pc.u3, NBR = K / (128 / BPS), tid = threadIdx.x;  // NBR: blocks per row
   const uint32_t m0 = blockIdx.y * GBM, n0 = blockIdx.x * BN;
   const int lane = tid & 31, warp = tid >> 5, wm = warp & 3, wn = warp >> 2, g = lane >> 2, tg = lane & 3;
   auto stage = [&](int b) { return gsm + b * STG; };
   auto srow = [&](uint32_t r) { return GLU ? blockIdx.y * 64 + (r & 63) : m0 + r; };  // source row of tile row r
-  float dreg[2] = {0, 0};
+  float dreg[BPS] = {};
   auto issue = [&](uint32_t st, int b) {
     uint8_t* W = stage(b); uint8_t* X = W + GBM * WS; float* XD = (float*)(X + BN * Q4XS);
-    for (uint32_t e = tid; e < GBM * BPS; e += 256) {  // 128 rows x BPS blocks of 16 B
-      const uint32_t r = e / BPS, w = e % BPS; const size_t blk = (size_t)min(srow(r), rows - 1) * NBR + st * BPS + w;
+    for (uint32_t e = tid; e < GBM * BPS * UPB; e += 256) {  // 128 rows x BPS blocks of 16 B (Q8_0: 32 B)
+      const uint32_t r = e / (BPS * UPB), w = e % (BPS * UPB); const size_t blk = ((size_t)min(srow(r), rows - 1) * NBR + st * BPS) * UPB + w;
       cp16(W + r * WS + 16 * w, ptr<const uint4>(GLU && r >= 64 ? pc.a[2] : pc.a[0]) + blk);
     }
     if (tid < GBM) {
@@ -1548,14 +1650,14 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_lb(PC pc) {
   issue(s0, 0);
   for (uint32_t st = s0; st < s1; st++) {
     const int b = (st - s0) & 1;
-    if (tid < GBM) { DA[b][tid][0] = dreg[0]; DA[b][tid][1] = dreg[1]; }  // d of this step's rows (loaded by issue)
+    if (tid < GBM) for (int w = 0; w < BPS; w++) DA[b][tid][w] = dreg[w];  // d of this step's rows (loaded by issue)
     if (st + 1 < s1) { issue(st + 1, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
     __syncthreads();
     uint8_t* W = stage(b); uint8_t* X = W + GBM * WS; float* XD = (float*)(X + BN * Q4XS);
     for (uint32_t i = tid; i < 4 * BN; i += 256) XDs[i / BN][i % BN] = XD[(i % BN) * 4 + i / BN];
     __syncthreads();
     uint32_t a[2][4][4];  // [mt][kk]: A fragments for the 4 chunks of 32 positions
-    float da[2][2][2];    // [mt][row g / g+8][block]
+    float da[2][2][BPS];  // [mt][row g / g+8][block]
 #pragma unroll
     for (int mt = 0; mt < 2; mt++) {
       const int ra = wm * 32 + mt * 16 + g, rb = ra + 8;
@@ -1565,6 +1667,19 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_lb(PC pc) {
         for (int kk = 0; kk < 4; kk++) {
           a[mt][kk][0] = q1pm(wd(wa, kk), tg); a[mt][kk][1] = q1pm(wd(wb, kk), tg);
           a[mt][kk][2] = q1pm(wd(wa, kk), tg + 4); a[mt][kk][3] = q1pm(wd(wb, kk), tg + 4);
+        }
+      } else if constexpr (TY == GGML_Q8_0) {  // block bb = chunk bb: int8 as is (positions 4tg.. in the first 16 B, 16 + 4tg.. in the second)
+#pragma unroll
+        for (int bb = 0; bb < 4; bb++) {
+          const uint4 wa0 = *(const uint4*)(W + ra * WS + 32 * bb), wa1 = *(const uint4*)(W + ra * WS + 32 * bb + 16);
+          const uint4 wb0 = *(const uint4*)(W + rb * WS + 32 * bb), wb1 = *(const uint4*)(W + rb * WS + 32 * bb + 16);
+          a[mt][bb][0] = wd(wa0, tg); a[mt][bb][1] = wd(wb0, tg); a[mt][bb][2] = wd(wa1, tg); a[mt][bb][3] = wd(wb1, tg);
+        }
+      } else if constexpr (TY == GGML_Q4_0) {  // block bb = chunk bb: positions 4tg.. = low nibbles of word tg, 16 + 4tg.. = its high nibbles
+#pragma unroll
+        for (int bb = 0; bb < 4; bb++) {
+          const uint4 wa = *(const uint4*)(W + ra * WS + 16 * bb), wb = *(const uint4*)(W + rb * WS + 16 * bb);
+          a[mt][bb][0] = q4m8(wd(wa, tg), 0); a[mt][bb][1] = q4m8(wd(wb, tg), 0); a[mt][bb][2] = q4m8(wd(wa, tg), 1); a[mt][bb][3] = q4m8(wd(wb, tg), 1);
         }
       } else {
 #pragma unroll
@@ -1578,7 +1693,7 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_lb(PC pc) {
         }
       }
 #pragma unroll
-      for (int w = 0; w < 2; w++) { da[mt][0][w] = DA[b][ra][w]; da[mt][1][w] = DA[b][rb][w]; }
+      for (int w = 0; w < BPS; w++) { da[mt][0][w] = DA[b][ra][w]; da[mt][1][w] = DA[b][rb][w]; }
     }
 #pragma unroll
     for (int nt = 0; nt < NT; nt++) {

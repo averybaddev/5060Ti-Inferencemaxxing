@@ -4,7 +4,7 @@
 #include <string>
 #include "kernels.cuh"
 #include "kern_table.cuh"
-#define KLIST X(1024) X(2048) X(2560) X(3072) X(3584) X(4096) X(5120) X(6144) X(8192) X(9216) X(9728) X(12288) X(17408)
+#define KLIST X(256) X(1024) X(1536) X(2048) X(2560) X(3072) X(3584) X(4096) X(5120) X(6144) X(8192) X(9216) X(9728) X(10240) X(12288) X(17408)
 template <int MODE> static Kern mv_one(uint32_t K, uint32_t W) {
   Kern k{}; k.block = dim3(32 * W); k.wpb = W;
   if (W != 8) { fprintf(stderr, "only 8-warp matvecs are built\n"); exit(1); }
@@ -14,7 +14,7 @@ template <int MODE> static Kern mv_one(uint32_t K, uint32_t W) {
 #undef X
     default: fprintf(stderr, "no matvec kernel for K = %u (add it to KLIST)\n", K); exit(1);
   }
-  k.rpw = mv_rows(MV_TY, K, MODE == 2 ? 2 : 1);
+  k.rpw = mv_rows(MV_TY, K, MODE >= 2 ? 2 : 1);
   return k;
 }
 template <int MODE> static Kern mvb_one(uint32_t K) {
@@ -28,5 +28,12 @@ template <int MODE> static Kern mvb_one(uint32_t K) {
   }
   return k;
 }
-Kern MV_FN(int mode, uint32_t K, uint32_t W) { return mode == 0 ? mv_one<0>(K, W) : mode == 1 ? mv_one<1>(K, W) : mv_one<2>(K, W); }
-Kern MVB_FN(int mode, uint32_t K) { return mode == 0 ? mvb_one<0>(K) : mode == 1 ? mvb_one<1>(K) : mvb_one<2>(K); }
+// mode 3 (gelu dual, Gemma): Q4_0 only
+Kern MV_FN(int mode, uint32_t K, uint32_t W) {
+  if (mode == 3) { if constexpr (MV_TY == GGML_Q4_0) return mv_one<3>(K, W); else { fprintf(stderr, "gelu dual matvec: Q4_0 only\n"); exit(1); } }
+  return mode == 0 ? mv_one<0>(K, W) : mode == 1 ? mv_one<1>(K, W) : mv_one<2>(K, W);
+}
+Kern MVB_FN(int mode, uint32_t K) {
+  if (mode == 3) { if constexpr (MV_TY == GGML_Q4_0) return mvb_one<3>(K); else { fprintf(stderr, "gelu dual matvec: Q4_0 only\n"); exit(1); } }
+  return mode == 0 ? mvb_one<0>(K) : mode == 1 ? mvb_one<1>(K) : mvb_one<2>(K);
+}

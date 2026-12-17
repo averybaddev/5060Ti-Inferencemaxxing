@@ -33,6 +33,11 @@ every path; results on all test models, not just one.
    16-row group per block); the gateway entry for gpu1 (website session, Miles's OK); no host-RAM cache of evicted
    slots (llama-server -cram).
 
+9. (2026-12-17, Miles: Gemma port, then MTP) Gemma 4 E2B / E4B (Q4_0 + Q8_0 low-bit kernels, head dims 256 / 512 with the
+   sliding window, shared KV layers, per-layer inputs, softcap; fused norm + quantize, gelu dual matvec) and MTP drafting
+   (`--mtp`): E2B 348 / 463 / 316 vs llama.cpp + MTP 297 / 403 / 288. Open: Gemma prompt processing (pp2048 15.4k vs 26.1k:
+   a tensor-core prompt attention for the head-dim-512 layers), drafting inside multi-slot passes.
+
 ## Later (Miles, 2026-12-13)
 - Hybrid prompt processing: find out what llama.cpp's prefill does better (its MMQ kernels: stream-K, tile shapes,
   int8 smem layout, q8_1 quantization; flash attention) and use its techniques (or its kernels, MIT license) for

@@ -35,7 +35,8 @@ static double now() { return std::chrono::duration<double>(std::chrono::steady_c
 struct Tensor { uint32_t type; std::vector<uint64_t> ne; uint64_t off; };
 struct Gguf {
   uint8_t* map = nullptr; size_t size = 0, data = 0; std::map<std::string, Tensor> t;
-  std::map<std::string, double> num; std::map<std::string, std::string> strs;
+  std::map<std::string, double> num; std::map<std::string, std::string> strs;  // scalar metadata
+  std::map<std::string, std::vector<double>> arr;  // numeric / bool array metadata
   size_t p = 0;
   template <class T> T rd() { T v; memcpy(&v, map + p, sizeof v); p += sizeof v; return v; }
   std::string str() { uint64_t n = rd<uint64_t>(); std::string s((char*)map + p, n); p += n; return s; }
@@ -59,6 +60,17 @@ struct Gguf {
         case 3: num[k] = rd<int16_t>(); break; case 4: num[k] = rd<uint32_t>(); break; case 5: num[k] = rd<int32_t>(); break;
         case 6: num[k] = rd<float>(); break; case 7: num[k] = rd<uint8_t>(); break; case 8: strs[k] = str(); break;
         case 10: num[k] = (double)rd<uint64_t>(); break; case 11: num[k] = (double)rd<int64_t>(); break; case 12: num[k] = rd<double>(); break;
+        case 9: {
+          uint32_t et = rd<uint32_t>(); uint64_t n = rd<uint64_t>();
+          if (et == 8 || et == 9) { p = at; skip(ty); break; }
+          for (uint64_t j = 0; j < n; j++) { size_t q = p; skip(et); double v = 0;
+            switch (et) { case 0: case 7: v = map[q]; break; case 1: v = (int8_t)map[q]; break; case 2: v = *(uint16_t*)(map + q); break;
+              case 3: v = *(int16_t*)(map + q); break; case 4: v = *(uint32_t*)(map + q); break; case 5: v = *(int32_t*)(map + q); break;
+              case 6: v = *(float*)(map + q); break; case 10: v = (double)*(uint64_t*)(map + q); break; case 11: v = (double)*(int64_t*)(map + q); break;
+              case 12: v = *(double*)(map + q); break; }
+            arr[k].push_back(v); }
+          break;
+        }
         default: p = at; skip(ty);
       }
       if (k == "general.alignment") align = num[k];
@@ -84,6 +96,10 @@ struct Mat { uint32_t type, rows, K; uint64_t a0, a1, a2; };
 struct Layer {
   Mat q, k, v, o, gate, up, down; uint64_t attn_norm, ffn_norm, q_norm, k_norm; uint32_t li = 0;  // li: index among attention / DeltaNet layers
   bool lin = false; Mat qkv, z, beta, alpha, sout; uint64_t conv_w = 0, gp = 0;  // Qwen3.5 linear attention (Gated DeltaNet)
+  // Gemma 4: head dim, FFN width, sliding window, own KV (else it reads layer kvsrc's), K / V cache addresses, post-norms,
+  // per-layer input gate / projection, output scale
+  uint32_t hd = 0, F = 0, kvsrc = 0; bool swa = false, haskv = true; uint64_t kk = 0, vv = 0, post_attn = 0, post_ffn = 0, post_ple = 0;
+  Mat igate, iproj; float oscale = 1;
 };
 
 struct Engine {
@@ -91,6 +107,23 @@ struct Engine {
   // Qwen3.5 hybrid: every interval-th layer is gated attention (head dim 256, partial RoPE, q = [q | gate] per head), the rest
   // Gated DeltaNet with NKH key / NVH value heads of 128, conv over CD = 2 KD + VD channels; NLIN layers own a recurrent state.
   bool hybrid = false; uint32_t NKH = 0, NVH = 0, KD = 0, VD = 0, CD = 0, NATT = 0, NLIN = 0, QF = 0;  // QF: q floats per token
+  // Gemma 4 (E2B / E4B): per-layer inputs of PLD per layer (table ple, plproj F16), sliding window SWA on the layers of head
+  // dim HDS (the others HD), logits soft-capped at softcap. All passes go through gemma_pass / gemma_prefill_ub.
+  bool gemma = false; uint32_t PLD = 0, SWA = 0, HDS = 0; float softcap = 0; Mat ple, plproj; uint64_t plnorm = 0, rope_s = 0;
+  std::vector<float> rope_sw; uint64_t PPLR = 0, PPLE = 0, PT = 0, PGT = 0; bool allrows = false;  // allrows: prompt passes keep every row (check)
+  // MTP drafter (Gemma 4 assistant GGUF, load_mtp): a few narrow layers that attend the target's own KV cache (its last SWA
+  // and full layers'), fed the target's token embedding and final-norm hidden state; k greedy tokens, all at one position.
+  struct MtL { Mat q, o, gate, up, down; uint64_t attn_norm = 0, q_norm = 0, post_attn = 0, ffn_norm = 0, post_ffn = 0; float oscale = 1; bool swa = false; uint32_t hd = 0; };
+  struct Mtp {
+    bool on = false; uint32_t D = 0, NH = 0, NKV = 0, F = 0; std::vector<MtL> L; Mat pre, post, head; uint64_t out_norm = 0, rope_a = 0, rope_s = 0;
+    uint8_t *w = nullptr, *act = nullptr; uint64_t XH = 0, X = 0, Q = 0, ATT = 0, T = 0, G = 0, U = 0, LOG = 0;
+    uint32_t* tok = nullptr; uint64_t tok_a = 0;  // mapped pinned [VT + 1]: the token in, the drafts out
+    std::map<uint32_t, cudaGraphExec_t> graphs;
+  } mt;
+  // PHN: the target's final-norm rows of its last pass ([VT][D], MTP only). npass counts passes that write it; slot s's
+  // rows are current while hpass[s] == npass, its last token's row is hrow[s] (-1: unknown, a verify pass).
+  uint64_t PHN = 0, npass = 0; std::vector<uint64_t> hpass; std::vector<int32_t> hrow;
+  void passed(uint32_t s, int32_t row) { npass++; hpass[s] = npass; hrow[s] = row; }
   uint8_t *ssm = nullptr, *convst = nullptr; size_t ssm_bytes = 0, conv_bytes = 0; uint64_t lqkv = 0, lconv = 0, lz = 0, lba = 0, lout = 0;
   Gguf g; uint32_t maxctx; std::string name;
   std::vector<Layer> L; Mat embd, head; uint64_t out_norm, rope_a;
@@ -182,10 +215,71 @@ struct Engine {
           q[4 * w + i] = v;
         }
       }
+    } else if (t.type == GGML_F16) {  // stored as Q8_0 (d = absmax / 127 per 32, as llama.cpp quantizes): the int8 kernels read it
+      m.type = GGML_Q8_0; const size_t nbl = (size_t)rows * (K / 32); m.a0 = place(nbl * 32); m.a1 = place(nbl * 2);
+      if (writing()) for (size_t b = 0; b < nbl; b++) {
+        const uint16_t* hp = (const uint16_t*)src + b * 32; float v[32], amax = 0;
+        for (int i = 0; i < 32; i++) { v[i] = __half2float(__ushort_as_half(hp[i])); amax = std::max(amax, fabsf(v[i])); }
+        const float d = amax / 127, id = d ? 1 / d : 0; const __half dh = __float2half(d); memcpy(hostp(m.a1) + b * 2, &dh, 2);
+        int8_t* q = (int8_t*)hostp(m.a0) + b * 32; for (int i = 0; i < 32; i++) q[i] = (int8_t)roundf(v[i] * id);
+      }
+    } else if (t.type == GGML_Q4_0) {  // block: d, then 16 B (byte j: positions j low nibble, j + 16 high): kept as is
+      const size_t nbl = (size_t)rows * (K / 32); m.a0 = place(nbl * 16); m.a1 = place(nbl * 2);
+      if (writing()) for (size_t b = 0; b < nbl; b++) { memcpy(hostp(m.a1) + b * 2, src + b * 18, 2); memcpy(hostp(m.a0) + b * 16, src + b * 18 + 2, 16); }
     } else die(("unsupported type for " + n).c_str());
     return m;
   }
+  float f32s(const std::string& n) { const Tensor& t = g.get(n); if (t.type != GGML_F32) die(("bad f32 tensor " + n).c_str()); return *(const float*)g.ptr(t); }
+  void build_gemma() {
+    used = 0; L.resize(NL);
+    embd = mat("token_embd.weight", D, NV); head = embd; out_norm = f32("output_norm.weight", D);  // tied
+    ple = mat("per_layer_token_embd.weight", NL * PLD, NV);  // one row per token (in VRAM: it fits next to the model on 8 GB)
+    plproj = mat("per_layer_model_proj.weight", D, NL * PLD); plnorm = f32("per_layer_proj_norm.weight", PLD);
+    rope_a = floats(rope_freq); rope_s = floats(rope_sw);
+    const uint32_t kvstart = NL - (uint32_t)g.getn("gemma4.attention.shared_kv_layers", 0);
+    const auto& pat = g.arr["gemma4.attention.sliding_window_pattern"]; const auto& ff = g.arr["gemma4.feed_forward_length"];
+    uint32_t na = 0;
+    for (uint32_t l = 0; l < NL; l++) {
+      std::string b = "blk." + std::to_string(l) + "."; Layer& y = L[l];
+      y.swa = pat.size() == NL && pat[l] != 0; y.hd = y.swa ? HDS : HD; y.F = ff.size() == NL ? (uint32_t)ff[l] : F; y.haskv = l < kvstart;
+      y.kvsrc = y.haskv ? l : kvstart - (y.swa ? 2 : 1);
+      if (!y.haskv && (L[y.kvsrc].swa != y.swa || !L[y.kvsrc].haskv)) die("Gemma 4: unexpected KV sharing layout");
+      y.li = y.haskv ? na++ : L[y.kvsrc].li;
+      y.q = mat(b + "attn_q.weight", D, NH * y.hd); y.o = mat(b + "attn_output.weight", NH * y.hd, D); y.q_norm = f32(b + "attn_q_norm.weight", y.hd);
+      if (y.haskv) { y.k = mat(b + "attn_k.weight", D, NKV * y.hd); y.v = mat(b + (g.has(b + "attn_v.weight") ? "attn_v.weight" : "attn_k.weight"), D, NKV * y.hd); y.k_norm = f32(b + "attn_k_norm.weight", y.hd); }
+      y.gate = mat(b + "ffn_gate.weight", D, y.F); y.up = mat(b + "ffn_up.weight", D, y.F); y.down = mat(b + "ffn_down.weight", y.F, D);
+      y.igate = mat(b + "inp_gate.weight", D, PLD); y.iproj = mat(b + "proj.weight", PLD, D);
+      y.attn_norm = f32(b + "attn_norm.weight", D); y.post_attn = f32(b + "post_attention_norm.weight", D);
+      y.ffn_norm = f32(b + "ffn_norm.weight", D); y.post_ffn = f32(b + "post_ffw_norm.weight", D); y.post_ple = f32(b + "post_norm.weight", D);
+      y.oscale = g.has(b + "layer_output_scale.weight") ? f32s(b + "layer_output_scale.weight") : 1.0f;
+    }
+    NATT = na;
+  }
+  void hparams_gemma() {
+    gemma = true; auto key = [&](const char* k) { return std::string("gemma4.") + k; };
+    NL = g.getn(key("block_count")); D = g.getn(key("embedding_length")); NH = g.getn(key("attention.head_count")); NKV = g.getn(key("attention.head_count_kv"));
+    HD = g.getn(key("attention.key_length")); HDS = g.getn(key("attention.key_length_swa")); NV = g.get("token_embd.weight").ne[1]; NROT = HD;
+    const auto& ff = g.arr[key("feed_forward_length")]; F = ff.empty() ? (uint32_t)g.getn(key("feed_forward_length")) : (uint32_t)*std::max_element(ff.begin(), ff.end());
+    if (g.has("blk.0.ffn_gate_inp.weight")) die("Gemma 4 MoE (26B-A4B) is not supported: E2B / E4B only");
+    eps = g.getn(key("attention.layer_norm_rms_epsilon")); PLD = g.getn(key("embedding_length_per_layer_input")); SWA = g.getn(key("attention.sliding_window"));
+    softcap = g.getn(key("final_logit_softcapping"), 0); QF = NH * HD;
+    if (g.getn(key("attention.value_length"), HD) != HD || g.getn(key("attention.value_length_swa"), HDS) != HDS) die("Gemma 4: K and V head dims must match");
+    if (HD != 512 || HDS != 256 || NH % NKV || (NH / NKV != 1 && NH / NKV != 2 && NH / NKV != 4 && NH / NKV != 8) || PLD != 256 || D % 256) die("unsupported Gemma 4 shape");
+    if (g.arr[key("attention.sliding_window_pattern")].size() != NL) die("Gemma 4: missing sliding window pattern");
+    if (g.get("token_embd.weight").type != GGML_Q6_K || g.get("per_layer_token_embd.weight").type != GGML_Q6_K) die("Gemma 4: token embeddings must be Q6_K");
+    neox = true; qknorm = true; bos = g.getn("tokenizer.ggml.add_bos_token", 0) ? (int)g.getn("tokenizer.ggml.bos_token_id") : -1; eos = g.getn("tokenizer.ggml.eos_token_id", -1);
+    // RoPE per pair (NEOX): full layers base^(-2i/HD) / rope_freqs (proportional: factor 1e30 = not rotated), SWA layers base_swa^(-2i/HDS)
+    const float base = g.getn(key("rope.freq_base"), 1e6), bs = g.getn(key("rope.freq_base_swa"), 1e4);
+    if (g.getn(key("rope.dimension_count"), HD) != HD || g.getn(key("rope.dimension_count_swa"), HDS) != HDS) die("Gemma 4: partial rotary dims not supported");
+    const float* fr = g.has("rope_freqs.weight") ? (const float*)g.ptr(g.get("rope_freqs.weight")) : nullptr;
+    rope_freq.resize(HD / 2); rope_sw.resize(HDS / 2);
+    for (uint32_t i = 0; i < HD / 2; i++) rope_freq[i] = powf(base, -2.0f * i / HD) / (fr ? fr[i] : 1.0f);
+    for (uint32_t i = 0; i < HDS / 2; i++) rope_sw[i] = powf(bs, -2.0f * i / HDS);
+    fprintf(stderr, "gemma4: %u layers, d %u, ffn %u, heads %u/%u, head dims %u/%u (swa %u), per-layer inputs %u, vocab %u, softcap %g, shared KV layers %g\n",
+            NL, D, F, NH, NKV, HD, HDS, SWA, PLD, NV, softcap, g.getn(key("attention.shared_kv_layers"), 0));
+  }
   void build() {
+    if (gemma) { build_gemma(); return; }
     used = 0; L.resize(NL);
     embd = mat("token_embd.weight", D, NV); out_norm = f32("output_norm.weight", D);
     head = g.has("output.weight") ? mat("output.weight", D, NV) : embd;
@@ -214,6 +308,7 @@ struct Engine {
 
   void hparams() {
     std::string arch = g.strs["general.architecture"];
+    if (arch == "gemma4") { hparams_gemma(); return; }
     if (arch != "qwen3" && arch != "llama" && arch != "mistral3" && arch != "qwen35") die(("unsupported architecture " + arch).c_str());
     hybrid = arch == "qwen35";
     auto key = [&](const char* k) { return arch + "." + k; };
@@ -272,12 +367,20 @@ struct Engine {
     CK(cudaMemcpy(dw, hw.data(), total, cudaMemcpyHostToDevice)); hw.clear(); hw.shrink_to_fit();
     munmap(g.map, g.size);
     NPMAX = (maxctx + PAGE - 1) / PAGE; NPAGES = NPMAX + NSLOT + 1; TRASH = NPAGES - 1; NCELL = NPAGES * PAGE;
-    CK(cudaMalloc(&kv, (size_t)2 * NATT * kvbytes()));
+    auto kvb = [&](uint32_t hd) { return (uint64_t)NKV * NCELL * (kv8 ? hd + hd / 16 : hd * 2); };  // one layer's K (or V)
+    size_t kvtot = (size_t)2 * NATT * kvbytes();
+    if (gemma) { kvtot = 0; for (auto& y : L) if (y.haskv) kvtot += 2 * kvb(y.hd); }
+    CK(cudaMalloc(&kv, kvtot));
+    if (gemma) {
+      uint64_t o = (uint64_t)kv;
+      for (auto& y : L) if (y.haskv) { y.kk = o; o += kvb(y.hd); y.vv = o; o += kvb(y.hd); }
+      for (auto& y : L) if (!y.haskv) { y.kk = L[y.kvsrc].kk; y.vv = L[y.kvsrc].vv; }
+    }
     {
       const size_t nw = RTMAX * 3 + (size_t)NSLOT * NPMAX;
       CK(cudaMalloc(&ptd, nw * 4)); CK(cudaMemset(ptd, 0, RTMAX * 3 * 4)); CK(cudaHostAlloc(&pth, (size_t)NSLOT * NPMAX * 4, 0));
       for (size_t i = 0; i < (size_t)NSLOT * NPMAX; i++) pth[i] = TRASH;
-      spg.assign(NSLOT, {}); freep.clear(); for (uint32_t i = TRASH; i-- > 0;) freep.push_back(i);  // back = page 0
+      spg.assign(NSLOT, {}); freep.clear(); hpass.assign(NSLOT, ~0ull); hrow.assign(NSLOT, -1); for (uint32_t i = TRASH; i-- > 0;) freep.push_back(i);  // back = page 0
       if (getenv("OURS_PAGE_SHUFFLE")) { std::mt19937 rg(5); std::shuffle(freep.begin(), freep.end(), rg); }  // testing: scattered pages
       for (uint32_t s = 0; s < NSLOT; s++) put_pt(s);
       const uint32_t* pt = ptd + RTMAX * 3; const uint32_t* rt = ptd;
@@ -307,10 +410,10 @@ struct Engine {
     uint32_t* hs; CK(cudaHostGetDevicePointer(&hs, state, 0)); hstate_a = (uint64_t)hs;
     CK(cudaHostAlloc(&logits_h, (size_t)NV * 4, 0)); CK(cudaHostAlloc(&slotlog, (size_t)NSLOT * NV * 4, 0));
     fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (%u slot%s, %u pages of %u, up to %u positions per sequence%s)\n", total / 1048576.0,
-            2.0 * NATT * kvbytes() / 1048576.0, NSLOT, NSLOT > 1 ? "s" : "", NPAGES, PAGE, maxctx, kv8 ? ", int8" : "");
+            kvtot / 1048576.0, NSLOT, NSLOT > 1 ? "s" : "", NPAGES, PAGE, maxctx, kv8 ? ", int8" : "");
   }
 
-  static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
+  static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : type == GGML_Q4_0 ? "q40" : type == GGML_Q8_0 ? "q80" : "q4k"; }
   static std::string key(uint32_t type, uint32_t K, int mode) { return std::string(ty(type)) + std::to_string(K) + "_" + std::to_string(mode); }
   void reg(const std::string& n, const void* f, uint32_t threads, size_t smem = 0) {
     Kern k{}; k.f = f; k.block = dim3(threads); k.smem = smem;
@@ -318,6 +421,7 @@ struct Engine {
     P[n] = k;
   }
   void pipelines() {
+    if (gemma) { pipelines_gemma(); return; }
     auto use = [&](const Mat& m, int mode) {
       std::string k = key(m.type, m.K, mode); if (P.count(k)) return;
       // warps per block (OURS_MVW="q4k9728_1=4,..." overrides, for tuning)
@@ -367,6 +471,46 @@ struct Engine {
     }
     reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 256); reg("quant_rows", (const void*)k_quant_rows, 256);
   }
+  void pipelines_gemma() {
+    auto use = [&](const Mat& m) { std::string k = key(m.type, m.K, 0); if (P.count(k)) return; P[k] = mv_table(m.type, 0, m.K, 8); P["b" + k] = mvb_table(m.type, 0, m.K); };
+    for (auto& y : L) {
+      use(y.q); if (y.haskv) { use(y.k); use(y.v); } use(y.o); use(y.gate); use(y.up); use(y.down); use(y.igate); use(y.iproj);
+      const std::string k3 = key(y.gate.type, y.gate.K, 3);  // gelu(gate x) * (up x) in one pass (one / few rows)
+      if (y.gate.type == GGML_Q4_0 && y.up.type == GGML_Q4_0 && !P.count(k3)) { P[k3] = mv_table(y.gate.type, 3, y.gate.K, 8); P["b" + k3] = mvb_table(y.gate.type, 3, y.gate.K); }
+    }
+    use(head); use(plproj);
+    reg("embed", (const void*)k_embed<GGML_Q6_K>, 256);
+    const uint32_t G = NH / NKV, mc = attn_mc; const void *as = nullptr, *af = nullptr;
+    reg("qk_rope_s", kv8 ? (const void*)k_qk_rope<256, 256, 256, true> : (const void*)k_qk_rope<256, 256, 256, false>, 256);
+    reg("qk_rope_f", kv8 ? (const void*)k_qk_rope<512, 512, 512, true> : (const void*)k_qk_rope<512, 512, 512, false>, 512);
+#define AG(GG) if (G == GG) { as = kv8 ? (const void*)k_attn_split<GG, true, 256, 256, true> : (const void*)k_attn_split<GG, false, 256, 256, true>; \
+                              af = kv8 ? (const void*)k_attn_split<GG, true, 512, 512, true> : (const void*)k_attn_split<GG, false, 512, 512, true>; }
+    AG(1) AG(2) AG(4) AG(8)
+#undef AG
+    if (!as) die("Gemma 4: query heads per KV head must be 1, 2, 4 or 8");
+    reg("attn_s", as, 256, (size_t)G * mc * 4); reg("attn_f", af, 256, (size_t)G * mc * 4);
+    reg("merge_s", (const void*)k_attn_merge<256>, 256); reg("merge_f", (const void*)k_attn_merge<512>, 512);
+    {  // prompt attention for the sliding-window layers (head dim 256): tensor cores, 32-key tiles, 16 rows per block
+      const void* ap = nullptr;
+#define AP3(GG) if (G == GG) ap = kv8 ? (const void*)k_attn_prefill<GG, true, 256, 256, 32, 1, true> : (const void*)k_attn_prefill<GG, false, 256, 256, 32, 1, true>;
+      AP3(1) AP3(2) AP3(4) AP3(8)
+#undef AP3
+      if (ap && !getenv("OURS_PF_DECATT")) reg("pfattn_s", ap, 32 * G, attn_smem<256, 32>());
+    }
+    reg("norm_add", (const void*)k_norm_add, 256); reg("ple_comb", (const void*)k_ple_comb, 256); reg("softcap", (const void*)k_softcap, 256);
+    reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 256); reg("quant_rows", (const void*)k_quant_rows, 256);
+    if (mt.on) {  // the drafter: its own query-head grouping, keys before the query's position only
+      const uint32_t G2 = mt.NH / mt.NKV; const void *ms = nullptr, *mf = nullptr;
+#define AM(GG) if (G2 == GG) { ms = kv8 ? (const void*)k_attn_split<GG, true, 256, 256, true> : (const void*)k_attn_split<GG, false, 256, 256, true>; \
+                               mf = kv8 ? (const void*)k_attn_split<GG, true, 512, 512, true> : (const void*)k_attn_split<GG, false, 512, 512, true>; }
+      AM(1) AM(2) AM(4) AM(8)
+#undef AM
+      if (!ms) die("--mtp: drafter query heads per KV head must be 1, 2, 4 or 8");
+      reg("mattn_s", ms, 256, (size_t)G2 * mc * 4); reg("mattn_f", mf, 256, (size_t)G2 * mc * 4);
+      use(mt.pre); use(mt.post); use(mt.head); for (auto& y : mt.L) { use(y.q); use(y.o); use(y.gate); use(y.up); use(y.down); }
+    }
+    pf_init();  // every Gemma pass (the decode graph too) runs on the rows buffers
+  }
   uint32_t attn_mc = 0, SMAX = SPLITS;  // split attention: max chunk, splits launched
   uint32_t pfrows = 16 * AWT;  // prompt attention: query rows per block
 
@@ -382,7 +526,9 @@ struct Engine {
     sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * std::max(NH * HD, VD) * 4); sz((size_t)UB * FC * 4); sz((size_t)UB * FC * 4); sz((size_t)LOGROWS * NV * 4); sz((size_t)UB * Kmax / 32 * 4);
     sz((size_t)UB * F + (size_t)UB * F / 32 * 8);  // fused gate/up output: x8, xd, x32 for the down GEMM
     sz((size_t)UB * 2 * NVH * 4);  // DeltaNet beta | alpha
+    if (gemma) { sz((size_t)UB * NL * PLD * 4); sz((size_t)UB * NL * PLD * 4); sz((size_t)UB * D * 4); sz((size_t)UB * PLD * 4); }  // PPLR, PPLE, PT, PGT
     CK(cudaMalloc(&pf, n)); uint64_t b = (uint64_t)pf;
+    if (gemma) { PPLR = b + o[14]; PPLE = b + o[15]; PT = b + o[16]; PGT = b + o[17]; }
     PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11]; PGLU = b + o[12]; PB = b + o[13];
     CK(cudaHostAlloc(&pfl, (size_t)LOGROWS * NV * 4, 0));
     auto gp = [&](const Mat& m) {
@@ -391,6 +537,13 @@ struct Engine {
         if (!getenv("OURS_GEMM1") && m.type == GGML_Q3_K) {
           reg(k, add ? (const void*)k_gemm_q3k<true, 128, 1> : (const void*)k_gemm_q3k<false, 128, 1>, 256, 2 * q3stage<128>());
           reg(k + "_32", add ? (const void*)k_gemm_q3k<true, 32, 2> : (const void*)k_gemm_q3k<false, 32, 2>, 256, 2 * q3stage<32>());
+          continue;
+        }
+        if (!getenv("OURS_GEMM1") && (m.type == GGML_Q4_0 || m.type == GGML_Q8_0)) {  // Q4_0 / Q8_0: k_gemm_lb (4 blocks per K step), 128 / 32 tokens
+#define LB4(T) if (m.type == T) { reg(k, add ? (const void*)k_gemm_lb<T, true, 128, 1> : (const void*)k_gemm_lb<T, false, 128, 1>, 256, 2 * lbstage<T, 128>()); \
+                                  reg(k + "_32", add ? (const void*)k_gemm_lb<T, true, 32, 2> : (const void*)k_gemm_lb<T, false, 32, 2>, 256, 2 * lbstage<T, 32>()); }
+          LB4(GGML_Q4_0) LB4(GGML_Q8_0)
+#undef LB4
           continue;
         }
         if (!getenv("OURS_GEMM1") && (m.type == GGML_Q1_0 || m.type == GGML_Q2_0)) {  // 1-2 bit types: k_gemm_lb, 128 / 32 tokens
@@ -422,10 +575,12 @@ struct Engine {
       }
     };
     for (auto& y : L) {
-      if (y.lin) { gp(y.qkv); gp(y.z); gp(y.beta); gp(y.alpha); gp(y.sout); } else { gp(y.q); gp(y.k); gp(y.v); gp(y.o); }
+      if (y.lin) { gp(y.qkv); gp(y.z); gp(y.beta); gp(y.alpha); gp(y.sout); } else { gp(y.q); if (!gemma || y.haskv) { gp(y.k); gp(y.v); } gp(y.o); }
       gp(y.gate); gp(y.up); gp(y.down);
+      if (gemma) { gp(y.igate); gp(y.iproj); }
     }
-    glu = !getenv("OURS_GEMM1") && !getenv("OURS_NO_GLU") && F % 128 == 0;
+    if (gemma) gp(plproj);
+    glu = !gemma && !getenv("OURS_GEMM1") && !getenv("OURS_NO_GLU") && F % 128 == 0;
     const uint32_t gt = L[0].gate.type;  // fused gate / up: all layers' gate and up of one type with a GLU kernel, down with a v2 GEMM
     for (auto& y : L) glu = glu && y.gate.type == gt && y.up.type == gt && (gt == GGML_Q4_K || gt == GGML_Q1_0 || gt == GGML_Q2_0 || gt == GGML_Q3_K)
                             && (y.down.type == GGML_Q4_K || y.down.type == GGML_Q6_K || y.down.type == gt);
@@ -447,8 +602,10 @@ struct Engine {
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + (add ? "a" : "w"); }
   uint32_t pend = 0;  // split-K partials (in PG) that the next quant_rows adds into its input
-  void quant_rows(uint64_t in, uint64_t normw, uint32_t K, uint32_t T, uint64_t mul = 0) {  // -> PQ8 / PD8 / PS16
-    PC p{}; p.a[0] = PQ8; p.a[1] = PD8; p.a[2] = PS16; p.a[3] = PS32; p.a[4] = in; p.a[5] = normw; p.a[6] = mul; p.a[8] = PG; p.u0 = K; p.u1 = T; p.u2 = pend; p.f0 = eps;
+  // flags: bit 0 gelu (not silu) for mul, bits 1..: mul's row stride in floats (0: K)
+  void quant_rows(uint64_t in, uint64_t normw, uint32_t K, uint32_t T, uint64_t mul = 0, uint32_t flags = 0, uint64_t fout = 0) {  // -> PQ8 / PD8 / PS16 (fout: also the float rows)
+    PC p{}; p.a[0] = PQ8; p.a[1] = PD8; p.a[2] = PS16; p.a[3] = PS32; p.a[4] = in; p.a[5] = normw; p.a[6] = mul; p.a[8] = pend ? PG : fout; p.u0 = K; p.u1 = T; p.u2 = pend; p.u3 = flags; p.f0 = eps;
+    if (gemma && T == 1 && !pend) { pend = 0; dispatch("quant", (K / 32 + 7) / 8, p); return; }  // one row: many blocks (latency)
     pend = 0; dispatch("quant_rows", T, p);
   }
   uint32_t gbn = getenv("OURS_GBN") ? atoi(getenv("OURS_GBN")) : 128;  // Q4_K GEMM tokens per block (64 or 128)
@@ -467,7 +624,7 @@ struct Engine {
     if (in) { p.a[3] = in; p.a[4] = in + (uint64_t)UB * m.K; p.a[5] = p.a[4] + (uint64_t)UB * m.K / 8; }
     p.u0 = m.rows; p.u1 = T; p.u2 = ldo; p.u3 = m.K;
     const bool v2 = !getenv("OURS_GEMM1"), small = v2 && T <= 32 && P.count(gk(m, add) + "_32");
-    const bool lb = v2 && (m.type == GGML_Q1_0 || m.type == GGML_Q2_0 || m.type == GGML_Q3_K);
+    const bool lb = v2 && (m.type == GGML_Q1_0 || m.type == GGML_Q2_0 || m.type == GGML_Q3_K || m.type == GGML_Q4_0 || m.type == GGML_Q8_0);
     uint32_t bn = small ? 32 : lb ? (m.type == GGML_Q2_0 ? 64 : 128) : v2 && (m.type == GGML_Q4_K || m.type == GGML_Q6_K) ? gbn : GBN;
     if (split > 1 && (getenv("OURS_GEMM1") || !add || (m.type != GGML_Q4_K && m.type != GGML_Q6_K && !lb) || (uint64_t)(split - 1) * T * ldo > (uint64_t)UB * F)) split = 1;
     p.a[8] = PG; pend = split - 1;
@@ -494,6 +651,7 @@ struct Engine {
     vinit();
     // up to vmv tokens: batched matvecs (each extra token costs ~1.3 ms on Qwen3-4B), more: the tensor-core prefill path (~12.5 ms)
     static const uint32_t vmv = getenv("OURS_VMV") ? atoi(getenv("OURS_VMV")) : 4;
+    if (gemma) { set_state(1, &pos, 1); set_state(2 + pos, (const uint32_t*)toks, T); gemma_pass(T, 1); CK(cudaStreamSynchronize(stream)); passed(cur_slot, -1); return vout; }
     if (T > vmv || hybrid) {
       mvrows = hybrid && T <= vmvh ? T : 0;
       prefill_ub(toks, T, pos, false, hybrid); quant_rows(PX, out_norm, D, T); gemm(head, false, T, PLOG, NV); mvrows = 0;
@@ -544,6 +702,7 @@ struct Engine {
   float* slotlog = nullptr;  // pinned [NSLOT][NV]: each slot's latest logits row
   const float* slot_logits(uint32_t s) const { return slotlog + (size_t)s * NV; }
   void issue_multi(uint32_t T) {
+    if (gemma) { gemma_pass(T, 2); return; }
     PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 2; e.u2 = D; dispatch("embed", T, e);
     const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
@@ -591,6 +750,7 @@ struct Engine {
     for (uint32_t t = 0; t < T; t++)
       if (logits[t]) CK(cudaMemcpyAsync(slotlog + (size_t)rows[3 * t + 2] * NV, (void*)(PLOG + (uint64_t)t * NV * 4), (size_t)NV * 4, cudaMemcpyDeviceToHost, stream));
     CK(cudaStreamSynchronize(stream));
+    npass++; for (uint32_t t = 0; t < T; t++) { hpass[rows[3 * t + 2]] = npass; hrow[rows[3 * t + 2]] = t; }
     return vout;
   }
   const float* logits_now() {  // logits of the last decode step or prefill (sampled decoding), into cur_slot's row
@@ -678,6 +838,7 @@ struct Engine {
   }
   void prefill(const int32_t* toks, uint32_t n, uint32_t p0, bool last = true) {
     pf_init();
+    if (gemma) { for (uint32_t c = 0; c < n; c += UB) gemma_prefill_ub(toks + c, std::min(UB, n - c), p0 + c, last && c + UB >= n); CK(cudaStreamSynchronize(stream)); if (last) passed(cur_slot, 0); return; }
     for (uint32_t c = 0; c < n; c += UB) {
       const uint32_t T = std::min(UB, n - c); mvrows = hybrid && T <= vmvh ? T : 0;  // short pieces (a chat turn's tail)
       prefill_ub(toks + c, T, p0 + c, last && c + UB >= n); mvrows = 0;
@@ -687,8 +848,197 @@ struct Engine {
   // Logits of rows r0 .. r0+n-1 (n <= LOGROWS) of the last micro-batch, into host memory: [n][NV].
   const float* pf_logits(uint32_t r0, uint32_t n) {
     quant_rows(PX + (uint64_t)r0 * D * 4, out_norm, D, n); gemm(head, false, n, PLOG, NV);
+    if (softcap > 0) { PC sc{}; sc.a[0] = PLOG; sc.u0 = n * NV; sc.f0 = softcap; dispatch("softcap", (n * NV + 255) / 256, sc); }
     CK(cudaMemcpyAsync(pfl, (void*)PLOG, (size_t)n * NV * 4, cudaMemcpyDeviceToHost, stream)); CK(cudaStreamSynchronize(stream));
     return pfl;
+  }
+
+  // ---- Gemma 4: one forward over T rows. mode 0: decode step (token state[0], logits to logits_a, argmax advances the
+  // state); 1: rows at positions state[1] + t (verify, prompt pieces; picks to vout, logits to PLOG); 2: multi-slot rows
+  // (row table). Inputs are quant_rows'd (PQ8 ...); one row runs the decode matvecs on them, more the batched ones / GEMMs.
+  void mm(const Mat& m, uint32_t T, uint64_t out) {
+    if (T == 1) {
+      PC pc{}; pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = m.type == GGML_Q6_K ? m.a2 : 0; pc.a[4] = PQ8; pc.a[5] = PD8; pc.a[8] = PS16; pc.a[6] = out; pc.u0 = m.rows;
+      const std::string kk = key(m.type, m.K, 0); const Kern& k = P[kk]; const uint32_t nrg = (m.rows + k.rpw - 1) / k.rpw;
+      dispatch(kk, (nrg + k.wpb - 1) / k.wpb, pc); return;
+    }
+    if (T <= MVB_NC || !P.count(gk(m, false))) { mvb(m, 0, T, out); return; }
+    gemm(m, false, T, out, m.rows);
+  }
+  void norm_add(uint64_t p, uint64_t w, float scale, uint32_t T, uint64_t X) {  // X += RMSNorm(p) * w, then * scale (0: none)
+    PC n{}; n.a[0] = X; n.a[1] = p; n.a[2] = w; n.u0 = D; n.f0 = eps; n.f1 = scale; dispatch("norm_add", T, n);
+  }
+  // per-layer inputs of T rows (embeddings at PX, tokens as `mode` says) -> PPLE [T][NL][PLD]
+  void gemma_ple(uint32_t T, int mode) {
+    PC e2{}; e2.a[0] = ple.a0; e2.a[1] = ple.a1; e2.a[2] = ple.a2; e2.a[3] = PPLR; e2.u0 = mode == 2 ? 2 : mode == 1 ? 1 : 0; e2.u2 = NL * PLD; e2.f1 = sqrtf((float)PLD) / sqrtf(2.0f);
+    dispatch("embed", T, e2);
+    quant_rows(PX, 0, D, T); mm(plproj, T, PPLE);
+    PC pl{}; pl.a[0] = PPLE; pl.a[1] = plnorm; pl.a[2] = PPLR; pl.u0 = NL; pl.f0 = eps * D; dispatch("ple_comb", NL, pl, T);
+  }
+  // attention of T rows (queries in PQ, positions as `mode` says) for layer y -> PATT; c0: first row of a prompt piece
+  void gemma_attn(const Layer& y, uint32_t T, int mode, uint32_t c0 = 0) {
+    const uint32_t QD = NH * y.hd; const std::string h = y.swa ? "s" : "f";
+    PC a{}; a.a[0] = PQ + (uint64_t)c0 * QD * 4; a.a[1] = y.kk; a.a[2] = y.vv; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT + (uint64_t)c0 * QD * 4; a.a[8] = c0;
+    a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = attn_mc | (mode == 2 ? 1u << 31 : cur_slot << 16); uint32_t w = y.swa ? SWA : 0; memcpy(&a.f0, &w, 4);
+    dispatch("attn_" + h, NKV * SMAX, a, T);
+    // the merge also quantizes its output rows for the o projection (as quant_rows would: PQ8 / PD8 / PS16)
+    a.a[0] = PQ8 + (uint64_t)c0 * QD; a.a[1] = PD8 + (uint64_t)c0 * QD / 32 * 4; a.a[2] = PS16 + (uint64_t)c0 * QD / 16 * 4; a.a[6] = 0; a.u3 = SMAX;
+    dispatch("merge_" + h, NH, a, T);
+  }
+  // X += RMSNorm(p) * w (* scale), then (q: the next matvec's input) the new rows quantized, RMS-normed with w2 if given
+  void norm_add_q(uint64_t p, uint64_t w, float scale, uint32_t T, uint64_t X, uint64_t w2) {
+    PC n{}; n.a[0] = X; n.a[1] = p; n.a[2] = w; n.a[3] = PQ8; n.a[4] = PD8; n.a[5] = PS16; n.a[6] = w2; n.u0 = D; n.f0 = eps; n.f1 = scale; dispatch("norm_add", T, n);
+  }
+  // inq: X's rows already quantized with this layer's attn_norm (the previous layer's last norm_add_q); fuse: this layer's
+  // last norm_add quantizes for the next layer
+  void gemma_layer(uint32_t l, uint32_t T, int mode, uint64_t X, uint64_t PLEb, bool inq = false, bool fuse = false) {
+    const Layer& y = L[l];
+    if (!inq) quant_rows(X, y.attn_norm, D, T);
+    mm(y.q, T, PQ); if (y.haskv) { mm(y.k, T, PK); mm(y.v, T, PV); }
+    PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = y.kk; r.a[6] = y.vv; r.a[8] = y.swa ? rope_s : rope_a;
+    r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = 1 | 2 | 8 | (mode == 2 ? 4 : 0) | cur_slot << 8; r.f0 = eps; r.f1 = 1.0f;
+    dispatch(y.swa ? "qk_rope_s" : "qk_rope_f", y.haskv ? NH + 2 * NKV : NH, r, T);  // KV-sharing layers: queries only
+    if (y.swa && mode == 1 && T > 16 && P.count("pfattn_s")) {  // prompt pieces, window layers: the tensor-core kernel
+      PC a{}; a.a[0] = PQ; a.a[1] = y.kk; a.a[2] = y.vv; a.a[4] = cur_slot; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = T; memcpy(&a.f0, &SWA, 4);
+      dispatch("pfattn_s", NKV, a, (T + 15) / 16);
+      quant_rows(PATT, 0, NH * y.hd, T);
+    } else for (uint32_t c0 = 0; c0 < T; c0 += VMAX) gemma_attn(y, std::min(VMAX, T - c0), mode, c0);  // (decode, verify, VMAX-row prompt pieces)
+    mm(y.o, T, PT);
+    norm_add_q(PT, y.post_attn, 0, T, X, y.ffn_norm);
+    const std::string k3 = key(y.gate.type, y.gate.K, 3);
+    if (T <= MVB_NC && P.count(k3)) {  // gelu(gate x) * (up x) in one pass
+      if (T == 1) {
+        PC pc{}; pc.a[0] = y.gate.a0; pc.a[1] = y.gate.a1; pc.a[2] = y.up.a0; pc.a[3] = y.up.a1; pc.a[4] = PQ8; pc.a[5] = PD8; pc.a[8] = PS16; pc.a[6] = PG; pc.u0 = y.F;
+        const Kern& k = P[k3]; const uint32_t nrg = (y.F + k.rpw - 1) / k.rpw; dispatch(k3, (nrg + k.wpb - 1) / k.wpb, pc);
+      } else mvb(y.gate, 3, T, PG, &y.up);
+      quant_rows(PG, 0, y.F, T);
+    } else { mm(y.gate, T, PG); mm(y.up, T, PU); quant_rows(PG, 0, y.F, T, PU, 1); }  // gelu(gate) * up
+    mm(y.down, T, PT);
+    norm_add_q(PT, y.post_ffn, 0, T, X, 0);  // the per-layer input gate reads x as is
+    // per-layer input: x += RMSNorm(proj(gelu(gate . x) * input_l)) * w, then * layer scale
+    mm(y.igate, T, PGT);
+    quant_rows(PGT, 0, PLD, T, PLEb + (uint64_t)l * PLD * 4, 1 | (NL * PLD) << 1); mm(y.iproj, T, PT);
+    if (fuse) norm_add_q(PT, y.post_ple, y.oscale, T, X, L[l + 1].attn_norm); else norm_add(PT, y.post_ple, y.oscale, T, X);
+  }
+  void gemma_head(uint32_t T, int mode, uint64_t X) {  // final norm, LM head, soft-cap, greedy pick(s)
+    const uint64_t lo = mode ? PLOG : logits_a;
+    quant_rows(X, out_norm, D, T, 0, 0, PHN); mm(head, T, lo);
+    if (softcap > 0) { PC sc{}; sc.a[0] = lo; sc.u0 = T * NV; sc.f0 = softcap; dispatch("softcap", (T * NV + 255) / 256, sc); }
+    PC am{}; am.a[0] = lo;
+    if (mode) { am.a[1] = vout_a; am.u0 = NV; am.u1 = 1; dispatch("argmax", 1, am, T); }
+    else { am.a[2] = hstate_a; am.u0 = NV; dispatch("argmax", 1, am); }
+  }
+  void gemma_pass(uint32_t T, int mode) {
+    PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = mode == 2 ? 2 : mode == 1 ? 1 : 0; e.u2 = D; e.f1 = sqrtf((float)D);
+    dispatch("embed", T, e);
+    gemma_ple(T, mode);
+    for (uint32_t l = 0; l < NL; l++) gemma_layer(l, T, mode, PX, PPLE, l > 0, l + 1 < NL);
+    gemma_head(T, mode, PX);
+  }
+  // Prompt micro-batch: layers that share an earlier layer's KV write nothing, so they run on the last row only (as
+  // llama.cpp prunes), unless every row's output is wanted (allrows: check). last: then the LM head on the last row.
+  void gemma_prefill_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
+    set_state(1, &p0, 1); set_state(2 + p0, (const uint32_t*)toks, T);
+    PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; e.u2 = D; e.f1 = sqrtf((float)D); dispatch("embed", T, e);
+    gemma_ple(T, 1);
+    uint32_t lend = NL; while (!allrows && lend > 0 && !L[lend - 1].haskv) lend--;
+    for (uint32_t l = 0; l < lend; l++) gemma_layer(l, T, 1, PX, PPLE, l > 0, l + 1 < lend);
+    if (!last) return;
+    uint32_t pl = p0 + T - 1; set_state(1, &pl, 1);  // argmax records the next token at p0 + T and advances pos
+    const uint64_t xl = PX + (uint64_t)(T - 1) * D * 4, pll = PPLE + (uint64_t)(T - 1) * NL * PLD * 4;
+    for (uint32_t l = lend; l < NL; l++) gemma_layer(l, 1, 1, xl, pll, l > lend, l + 1 < NL);
+    gemma_head(1, 0, xl);
+  }
+
+  // ---- MTP drafting (Gemma 4 assistant) ----
+  // Loads the drafter's weights into their own buffer (before pipelines()); its K / V come from the target's cache.
+  void load_mtp(const char* path) {
+    if (!gemma) die("--mtp: Gemma 4 targets only (the drafter reads the target's KV cache)");
+    Gguf g2; g2.open(path); std::swap(g, g2);
+    if (g.strs["general.architecture"] != "gemma4-assistant") die("--mtp: not a gemma4-assistant GGUF");
+    auto key = [&](const char* k) { return std::string("gemma4-assistant.") + k; };
+    mt.D = g.getn(key("embedding_length")); mt.NH = g.getn(key("attention.head_count")); mt.NKV = g.getn(key("attention.head_count_kv")); mt.F = g.getn(key("feed_forward_length"));
+    const uint32_t nl = g.getn(key("block_count")); const auto pat = g.arr[key("attention.sliding_window_pattern")];
+    if (g.getn(key("embedding_length_out")) != D || g.get("token_embd.weight").ne[1] != NV || g.getn(key("attention.key_length")) != HD ||
+        g.getn(key("attention.key_length_swa")) != HDS || mt.NKV != NKV || mt.NH % mt.NKV || pat.size() != nl || g.getn(key("attention.sliding_window")) != SWA || mt.D % 256 || mt.F % 256)
+      die("--mtp: the drafter does not match the target model");
+    if (NL < 2 || !L[NL - 2].swa || L[NL - 1].swa) die("--mtp: the target's last two layers must be sliding-window, then full");
+    const float base = g.getn(key("rope.freq_base"), 1e6), bs = g.getn(key("rope.freq_base_swa"), 1e4);
+    const float* fr = g.has("rope_freqs.weight") ? (const float*)g.ptr(g.get("rope_freqs.weight")) : nullptr;
+    std::vector<float> rf(HD / 2), rs(HDS / 2);
+    for (uint32_t i = 0; i < HD / 2; i++) rf[i] = powf(base, -2.0f * i / HD) / (fr ? fr[i] : 1.0f);
+    for (uint32_t i = 0; i < HDS / 2; i++) rs[i] = powf(bs, -2.0f * i / HDS);
+    uint8_t* dw0 = dw; const size_t u0 = used;
+    auto build = [&] {  // pass 1 (dw == nullptr) measures, pass 2 writes into the staging copy (as build())
+      used = 0; mt.L.assign(nl, MtL{});
+      mt.head = mat("token_embd.weight", mt.D, NV); mt.out_norm = f32("output_norm.weight", mt.D);
+      mt.pre = mat("nextn.pre_projection.weight", 2 * D, mt.D); mt.post = mat("nextn.post_projection.weight", mt.D, D);
+      mt.rope_a = floats(rf); mt.rope_s = floats(rs);
+      for (uint32_t l = 0; l < nl; l++) {
+        std::string b = "blk." + std::to_string(l) + "."; MtL& y = mt.L[l];
+        y.swa = pat[l] != 0; y.hd = y.swa ? HDS : HD;
+        y.q = mat(b + "attn_q.weight", mt.D, mt.NH * y.hd); y.o = mat(b + "attn_output.weight", mt.NH * y.hd, mt.D); y.q_norm = f32(b + "attn_q_norm.weight", y.hd);
+        y.gate = mat(b + "ffn_gate.weight", mt.D, mt.F); y.up = mat(b + "ffn_up.weight", mt.D, mt.F); y.down = mat(b + "ffn_down.weight", mt.F, mt.D);
+        y.attn_norm = f32(b + "attn_norm.weight", mt.D); y.post_attn = f32(b + "post_attention_norm.weight", mt.D);
+        y.ffn_norm = f32(b + "ffn_norm.weight", mt.D); y.post_ffn = f32(b + "post_ffw_norm.weight", mt.D);
+        y.oscale = g.has(b + "layer_output_scale.weight") ? f32s(b + "layer_output_scale.weight") : 1.0f;
+      }
+    };
+    dw = nullptr; build();
+    const size_t total = used; CK(cudaMalloc(&mt.w, total)); dw = mt.w; hw.resize(total); build();
+    CK(cudaMemcpy(mt.w, hw.data(), total, cudaMemcpyHostToDevice)); hw.clear(); hw.shrink_to_fit();
+    dw = dw0; used = u0;
+    munmap(g.map, g.size); std::swap(g, g2);
+    size_t n = 0; std::vector<size_t> o; auto sz = [&](size_t f) { o.push_back(n); n += (f * 4 + 255) / 256 * 256; };
+    sz((size_t)VT * D); sz(2 * D); sz(mt.D); sz(mt.NH * HD); sz(mt.NH * HD); sz(mt.D); sz(mt.F); sz(mt.F); sz(NV);
+    CK(cudaMalloc(&mt.act, n)); CK(cudaMemset(mt.act, 0, n)); const uint64_t b = (uint64_t)mt.act;
+    PHN = b + o[0]; mt.XH = b + o[1]; mt.X = b + o[2]; mt.Q = b + o[3]; mt.ATT = b + o[4]; mt.T = b + o[5]; mt.G = b + o[6]; mt.U = b + o[7]; mt.LOG = b + o[8];
+    CK(cudaHostAlloc(&mt.tok, (VT + 1) * 4, cudaHostAllocMapped)); uint32_t* d; CK(cudaHostGetDevicePointer(&d, mt.tok, 0)); mt.tok_a = (uint64_t)d;
+    mt.on = true;
+    fprintf(stderr, "MTP drafter: %u layers, d %u, heads %u/%u, ffn %u, %.1f MiB\n", nl, mt.D, mt.NH, mt.NKV, mt.F, total / 1048576.0);
+  }
+  // k draft steps. Step i: x = [embedding(tok[i]) * sqrt(D), h] -> pre-projection -> layers (query at the draft position,
+  // keys before it) -> final norm -> tok[i + 1] = argmax(head), h = post-projection (the next step's).
+  void mtp_issue(uint32_t k) {
+    auto nadd = [&](uint64_t p, uint64_t w, float scale) { PC n{}; n.a[0] = mt.X; n.a[1] = p; n.a[2] = w; n.u0 = mt.D; n.f0 = eps; n.f1 = scale; dispatch("norm_add", 1, n); };
+    for (uint32_t i = 0; i < k; i++) {
+      PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = mt.XH; e.a[4] = mt.tok_a + 4 * i; e.u0 = 3; e.u2 = D; e.f1 = sqrtf((float)D);
+      dispatch("embed", 1, e);
+      quant_rows(mt.XH, 0, 2 * D, 1); mm(mt.pre, 1, mt.X);
+      for (const MtL& y : mt.L) {
+        const Layer& src = L[y.swa ? NL - 2 : NL - 1]; const std::string h = y.swa ? "s" : "f";
+        quant_rows(mt.X, y.attn_norm, mt.D, 1); mm(y.q, 1, mt.Q);
+        PC r{}; r.a[0] = mt.Q; r.a[3] = y.q_norm; r.a[5] = src.kk; r.a[6] = src.vv; r.a[8] = y.swa ? mt.rope_s : mt.rope_a;
+        r.u0 = NCELL; r.u1 = mt.NH; r.u2 = mt.NKV; r.u3 = 1 | 2 | cur_slot << 8; r.f0 = eps; r.f1 = 1.0f;
+        dispatch(y.swa ? "qk_rope_s" : "qk_rope_f", mt.NH, r);  // queries only
+        PC a{}; a.a[0] = mt.Q; a.a[1] = src.kk; a.a[2] = src.vv; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = mt.ATT;
+        a.u0 = NCELL; a.u1 = mt.NH; a.u2 = mt.NKV; a.u3 = attn_mc | cur_slot << 16 | 1u << 30; uint32_t w = y.swa ? SWA : 0; memcpy(&a.f0, &w, 4);
+        dispatch("mattn_" + h, mt.NKV * SMAX, a);
+        a.a[0] = a.a[1] = a.a[2] = 0; a.a[6] = 0; a.u3 = SMAX; dispatch("merge_" + h, mt.NH, a);
+        quant_rows(mt.ATT, 0, mt.NH * y.hd, 1); mm(y.o, 1, mt.T); nadd(mt.T, y.post_attn, 0);
+        quant_rows(mt.X, y.ffn_norm, mt.D, 1); mm(y.gate, 1, mt.G); mm(y.up, 1, mt.U);
+        quant_rows(mt.G, 0, mt.F, 1, mt.U, 1); mm(y.down, 1, mt.T); nadd(mt.T, y.post_ffn, y.oscale);  // x = (x + RMSNorm(ffn) w) * scale
+      }
+      quant_rows(mt.X, mt.out_norm, mt.D, 1); mm(mt.head, 1, mt.LOG); mm(mt.post, 1, mt.XH + (uint64_t)D * 4);
+      PC am{}; am.a[0] = mt.LOG; am.a[1] = mt.tok_a + 4 * (i + 1); am.u0 = NV; am.u1 = 1; dispatch("argmax", 1, am);
+    }
+  }
+  // k draft tokens after tok (at position pos; the target's KV holds positions < pos), from the hidden row `row` of the
+  // target's last pass (PHN). Of the target's state words it sets pos only (every pass sets its own).
+  void draft_mtp(int32_t tok, uint32_t pos, uint32_t row, uint32_t k, std::vector<int32_t>& out) {
+    mt.tok[0] = tok; set_state(1, &pos, 1);
+    CK(cudaMemcpyAsync((void*)(mt.XH + (uint64_t)D * 4), (void*)(PHN + (uint64_t)row * D * 4), (size_t)D * 4, cudaMemcpyDeviceToDevice, stream));
+    if (trace) mtp_issue(k);
+    else {
+      if (!mt.graphs.count(k)) {
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal)); mtp_issue(k);
+        cudaGraph_t gr; CK(cudaStreamEndCapture(stream, &gr)); CK(cudaGraphInstantiate(&mt.graphs[k], gr, 0));
+      }
+      CK(cudaGraphLaunch(mt.graphs[k], stream));
+    }
+    CK(cudaStreamSynchronize(stream));
+    out.assign(mt.tok + 1, mt.tok + 1 + k);
   }
 
   bool pdl = !getenv("OURS_NO_PDL");
@@ -738,6 +1088,7 @@ struct Engine {
     cur_slot = keep;
   }
   void issue(bool readback) {
+    if (gemma) { gemma_pass(1, 0); if (readback) CK(cudaMemcpyAsync(logits_h, (void*)logits_a, (size_t)NV * 4, cudaMemcpyDeviceToHost, stream)); return; }
     PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = x; e.u2 = D; dispatch("embed", 1, e);
     const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
@@ -767,7 +1118,7 @@ struct Engine {
   }
   void steps(uint32_t n) {
     for (uint32_t i = 0; i < n; i++) if (trace) issue(rb_); else CK(cudaGraphLaunch(gexecs[cur_slot], stream));
-    CK(cudaStreamSynchronize(stream));
+    CK(cudaStreamSynchronize(stream)); passed(cur_slot, 0);
   }
   // Qwen3.5 prompt-cache checkpoints: the DeltaNet states (recurrence + conv) to / from pinned host memory (~150 MB, ~6 ms)
   // (cur_slot's)
@@ -980,7 +1331,8 @@ struct Generator {
   static constexpr uint32_t CKBACK = 16;
   uint8_t* ck = nullptr; uint32_t ckpos = 0;  // ckpos 0: no checkpoint
   bool lazy_draft = false;  // server: the draft model catches up on its first draft, after the first token is out
-  double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VT + 1] = {0}, dcost = 0;
+  double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VT + 1] = {0}, dcost = 0, mcost = 0;  // src 5: MTP drafter
+  uint32_t mmax = getenv("OURS_MTP_N") ? atoi(getenv("OURS_MTP_N")) : 4;  // MTP draft tokens at most (all drafted at one position)
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; bool oom = false, cancelled = false; };
   Sched* S; std::unique_ptr<Sched> own; uint32_t slot = 0;  // GPU access (server: shared by the slots' generators); this one's slot
   // Live view of the running generation (server: timings on every chunk, prompt progress). live / pt0 / dt0 are written
@@ -1044,7 +1396,9 @@ struct Generator {
       double t1 = now(); e.feed(tok, pos); cost[1] = now() - t1;
       for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, pos); cost[T] = now() - t1; }
       if (dm) { t1 = now(); dm->feed(tok, pos); dm->steps(3); dcost = (now() - t1) / 4; }
+      if (e.mt.on) { std::vector<int32_t> dd; e.feed(tok, pos); t1 = now(); e.draft_mtp(tok, pos + 1, 0, 2, dd); mcost = (now() - t1) / 2; }
     }
+    e.hrow[slot] = -1;  // these passes ran tok itself: no hidden row for drafting after it
   }
   // Tokens of prompt whose KV (and, Qwen3.5, recurrent state: the whole history or the checkpoint) this generator holds.
   uint32_t cached(const std::vector<int32_t>& prompt) const {
@@ -1127,7 +1481,13 @@ struct Generator {
       double rn = 0, rd = 0; uint32_t kn = 0, kd = 0;
       if (alone && (spec == 1 || spec == 3)) { src = lookup(d, avail); if (src) { kn = pick(src, d.size(), 0, &rn); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
       if (alone && dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
-      if (src && (!kd || rn >= rd)) d.resize(kn);
+      // MTP: needs the target's hidden row of this token (its last pass ran this slot)
+      double rm = 0; uint32_t km = 0;
+      if (alone && spec && e.mt.on && e.hpass[slot] == e.npass && e.hrow[slot] >= 0) {
+        km = pick(5, std::min(avail, mmax), mcost ? mcost : 0.08 * (cost[1] ? cost[1] : 0.02), &rm); if (!km) alpha[5] += (0.6 - alpha[5]) * 0.03;
+      }
+      if (src && (!kd || rn >= rd) && (!km || rn >= rm)) d.resize(kn);
+      else if (km && (!kd || rm >= rd)) { S->excl(slot, [&] { double t0 = now(); e.draft_mtp(tok, pos, e.hrow[slot], km, d); ema(mcost, (now() - t0) / km, 0.2); }); src = 5; }
       else if (kd) { S->excl(slot, [&] { draft(d, pos, kd); }); src = 1; }
       else src = 0;
       if (!src) d.clear();
@@ -1163,6 +1523,7 @@ struct Generator {
       if (getenv("OURS_SPECDBG")) { fprintf(stderr, "pos %u src %d:", pos, src); for (size_t i = 0; i < d.size(); i++) fprintf(stderr, " %d/%u", d[i], vo[i]); fprintf(stderr, " -> %u\n", a); }
       for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       st.vsteps++; st.drafted += d.size(); st.accepted += a;
+      e.hrow[slot] = a;  // the verify pass's row that gave `next` (MTP's hidden input)
       uint32_t base = pos;
       for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
       bool stop = !go || st.made >= n;
@@ -1211,12 +1572,17 @@ int main(int argc, char** argv) {
   CK(cudaSetDevice(0)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0)); nsm = pr.multiProcessorCount;
   if (!strstr(pr.name, "5060 Ti")) fprintf(stderr, "warning: tuned for the RTX 5060 Ti, running on %s\n", pr.name);
   Engine e; double t0 = now();
-  for (int i = 3; i + 1 < argc; i++) if (std::string(argv[i]) == "--parallel") e.NSLOT = std::max(1, atoi(argv[i + 1]));  // read before load
+  for (int i = 3; i + 1 < argc; i++) {  // read before load
+    if (std::string(argv[i]) == "--parallel") e.NSLOT = std::max(1, atoi(argv[i + 1]));
+    if (std::string(argv[i]) == "--mtp") setenv("OURS_MTP", argv[i + 1], 1);
+  }
   if (cmd == "multitest") e.NSLOT = getenv("OURS_MT_N") ? atoi(getenv("OURS_MT_N")) : 3;
   if (cmd == "multibench") e.NSLOT = atoi(argv[4]);
   if (e.NSLOT > Engine::RTMAX) die("--parallel: at most 16");
   // OURS_CTX: the context per user; one sequence may use the whole pool (OURS_CTX * NSLOT positions), as llama-server -kvu
-  e.load(argv[2], (getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096) * e.NSLOT); e.pipelines(); e.record(cmd == "check" || cmd == "pfcmp");  // with the logits copy to the host
+  e.load(argv[2], (getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096) * e.NSLOT);
+  if (getenv("OURS_MTP") && *getenv("OURS_MTP")) e.load_mtp(getenv("OURS_MTP"));  // before pipelines(): the passes write its input rows
+  e.pipelines(); e.record(cmd == "check" || cmd == "pfcmp" || cmd == "tfcheck");  // with the logits copy to the host
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
   if (cmd == "serve") {
 #ifdef OURS_SERVER
@@ -1235,7 +1601,7 @@ int main(int argc, char** argv) {
     FILE* dump = getenv("OURS_DUMP") ? fopen(getenv("OURS_DUMP"), "wb") : nullptr;  // our logits rows, for exact before / after comparisons
     // OURS_PREFILL=k: positions 0..k-1 through the batched prefill (logits of its last micro-batch), the rest decode steps
     int npf = getenv("OURS_PREFILL") ? std::min(n, atoi(getenv("OURS_PREFILL"))) : 0, lb = npf > 0 ? (npf - 1) / Engine::UB * Engine::UB : 0, skipped = 0;
-    if (npf > 0) e.prefill(toks.data(), npf, 0, false);
+    e.allrows = true; if (npf > 0) e.prefill(toks.data(), npf, 0, false);
     const float* slice = nullptr; const float* vslice = nullptr; const uint32_t* vo = nullptr; int v0 = 0;
     const int vt = getenv("OURS_VERIFY") ? std::min<int>(Engine::VT, atoi(getenv("OURS_VERIFY"))) : 0;
     for (int i = 0; i < n; i++) {
@@ -1300,6 +1666,20 @@ int main(int argc, char** argv) {
     if (const char* of = getenv("OURS_OUT")) { FILE* f = fopen(of, "w"); for (int32_t t : out) fprintf(f, "%d\n", t); fclose(f); }
     printf("{\"n_prompt\": %zu, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
            prompt.size(), st.made, st.prefill_s, st.decode_s, (st.made - 1) / st.decode_s, st.steps, st.vsteps, st.drafted, st.accepted);
+  } else if (cmd == "tfcheck") {  // ours tfcheck <model> <prompt.tok> <gen.tok>: is every generated token the plain decode step's
+    // pick? (speculative output differs only where the batched verify numerics break a near-tie: small margins)
+    auto rd = [&](const char* fn) { std::vector<int32_t> v; FILE* f = fopen(fn, "r"); if (!f) die("no token file"); int t; while (fscanf(f, "%d", &t) == 1) v.push_back(t); fclose(f); return v; };
+    std::vector<int32_t> pr = rd(argv[3]), gn = rd(argv[4]);
+    if (pr.size() + gn.size() + 1 > e.maxctx) die("too long");
+    e.prefill(pr.data(), pr.size(), 0);
+    uint32_t bad = 0; double worst = 0;
+    for (size_t j = 0; j < gn.size(); j++) {
+      const float* o;
+      if (j) { e.feed(gn[j - 1], pr.size() + j - 1); o = e.logits_h; } else o = e.logits_now();
+      uint32_t am = 0; for (uint32_t v = 1; v < e.NV; v++) if (o[v] > o[am]) am = v;
+      if ((int32_t)am != gn[j]) { double m = o[am] - o[gn[j]]; bad++; worst = std::max(worst, m); fprintf(stderr, "gen %zu: token %d, plain pick %u, margin %.4f\n", j, gn[j], am, m); }
+    }
+    printf("{\"checked\": %zu, \"max_margin\": %.4f, \"mismatch\": %u}\n", gn.size(), worst, bad);
   } else if (cmd == "vbench") {  // ours vbench <model> <ctx>: time of one verify pass per token count (vs one decode step)
     uint32_t np = atoi(argv[3]); std::vector<int32_t> toks(np + Engine::VT); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
     e.prefill(toks.data(), np, 0);

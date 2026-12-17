@@ -19,7 +19,8 @@ Numbers: [`results/RESULTS.md`](results/RESULTS.md); baseline: [`results/BASELIN
   (tested: build b12845, `b80ec40d0`). The engine itself does not use llama.cpp.
 - Models: GGUF files of the architectures `qwen3`, `llama`, `mistral3`, `qwen35` (Qwen3.5 hybrid, e.g. Bonsai-27B) with
   Q4_K / Q6_K / Q3_K / Q1_0 / Q2_0 weights (e.g. Qwen3-4B-Instruct-2507 Q4_K_M, Llama-3.2-3B-Instruct Q4_K_M,
-  Bonsai-8B / Bonsai-27B Q1_0, Ternary-Bonsai-8B Q2_0). Anything else stops with "unsupported ...".
+  Bonsai-8B / Bonsai-27B Q1_0, Ternary-Bonsai-8B Q2_0), and `gemma4` E2B / E4B (Google's QAT Q4_0 files; no MoE 26B), with
+  their MTP drafters (`--mtp`). Anything else stops with "unsupported ...".
 
 ## Quick start
 ```
@@ -56,7 +57,7 @@ tools/check_all.sh [dump_dir]                        # every test model, every p
 ```
 ## Server (OpenAI API)
 ```
-build/ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--parallel N] [--spec 0-3] [--draft D.gguf]
+build/ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--parallel N] [--spec 0-3] [--draft D.gguf] [--mtp M.gguf]
                   [--alias name] [--reasoning-format deepseek|none]   # OURS_CTX: context per user (default 4096)
 ```
 `GET /health`, `/props`, `/v1/models`, `POST /v1/chat/completions`, `/v1/completions` (text or token ids), llama-server's
@@ -68,6 +69,10 @@ llama-server does (one string, special tokens parsed).
 positions in 256-position pages; one sequence may use all of it. Plain decode steps of all generating slots run as one
 batched pass (each weight read once); prompts are taken in arrival order, in 128-token pieces while others generate.
 Speculative decoding (n-gram, plus the draft model with `--draft`, which needs `--parallel 1`) while one generation runs.
+`--mtp <drafter.gguf>` (Gemma 4): the model's MTP drafter (`gemma4-assistant` GGUF, e.g. `gemma-4-E2B-it-qat-MTP-Q4_0.gguf`)
+drafts up to 4 tokens per step (`OURS_MTP_N`) from the target's own KV cache and hidden state; works with `--parallel`
+(drafts while one generation runs). `ours tfcheck <model> <prompt.tok> <gen.tok>` checks that every generated token is the
+plain decode step's pick (speculative output may differ only at near-ties).
 Each slot keeps its history as a prompt cache (Qwen3.5: plus a recurrent-state checkpoint 16 tokens before each prompt's
 end, so a chat's next turn reuses it); idle slots' pages are taken least recently used first. A full pool ends a request
 with llama-server's "Context size has been exceeded." error; a client that leaves stops its prompt processing. Tokenizer and chat template come from libllama

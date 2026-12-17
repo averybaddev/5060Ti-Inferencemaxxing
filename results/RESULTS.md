@@ -20,6 +20,23 @@ Every model's logits are checked against llama.cpp (decode, prefill and verify p
 | Bonsai-8B Q1_0 | 4891 | **5803** (+19%) | 230.4 | **236.0** (+2%) |
 | Ternary-Bonsai-8B Q2_0 | 4915 | **4993** (+2%) | 151.4 | **152.7** (+1%) |
 
+## Gemma 4 E2B / E4B with MTP (2026-12-17)
+Google's QAT Q4_0 files, int8 KV, llama.cpp CUDA b12845 (`-fa on -ctk q8_0 -ctv q8_0`). Server chat answers, greedy, one
+user, tok/s (code edit / summarize / story); MTP drafter = the model's own `gemma-4-*-it-qat-MTP-Q4_0.gguf`.
+
+| | llama.cpp plain | llama.cpp + MTP (n-max 3, its best) | ours plain | **ours + MTP** (up to 4) |
+|---|---|---|---|---|
+| E2B, 400 tokens | 160 / 162 / 166 | 297 / 403 / 288 | 164 / 164 / 165 | **348 / 463 / 316** |
+| E4B, 300 tokens | (tg128 99) | 265 / 228 / 157 | 103 / 103 / 103 | **300 / 257 / 172** |
+
+- Decode (`bench 512 128` vs `llama-bench tg128`): E2B 190 vs 176, E4B 102 vs 99. Prompt (pp512 / pp2048): E2B 17163 /
+  15368 vs 22149 / 26136, E4B 4917 / 4526 vs 9298 / 10097: behind (the 512-wide full-attention layers still use the
+  decode attention kernel for prompts; open).
+- 4 users at once (`--parallel 4`, 200 tokens each): 563 tok/s total (llama-server `-np 4 -kvu` with MTP: 540, without: 495).
+- Quality vs llama.cpp's logits: E2B mean KL 0.0011 (84 positions; 0.0024 over 1604 with the sliding window active), E4B
+  0.00055, top-1 96-100%, every path (decode, prefill, verify, int8 KV, scattered pages). `per_layer_model_proj` (F16)
+  is stored as Q8_0. MTP: every emitted token is the target's own pick (`tfcheck`: 0 mismatches in every E2B and E4B MTP run, 3300 tokens).
+
 ## Several users at once (`--parallel`, 2026-12-16): Bonsai-27B Q1_0 (qwen35 hybrid, 27B), the site's gpu1 model
 
 Server vs llama-server with the site's gpu1 arguments (`-c 65536 -np 4 -kvu -fa on -ctk/-ctv q8_0 -cram 2048`,
