@@ -258,13 +258,17 @@ __host__ __device__ constexpr int mv_rows(int ty, int K, int nm) {  // rows per 
   return r;
 }
 
-template <int TY, int MODE, int K, int MV_WARPS>
+// MC: the multi-column form (Q1_0 exact / multi passes, u2 columns); MC false compiles to the plain decode kernel. Without
+// FMA contraction (mvk is built with -fmad=false) both forms round every column alike.
+template <int TY, int MODE, int K, int MV_WARPS, bool MC = false>
 __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE >= 2 ? 2 : 1, LD = mv_loads(TY);
   // TP (Q1_0): a row's units padded to whole warps, so a lane holds the same units of every row and its x loads are
   // shared by all of them (at K = 5120 / 6144 / 17408 lanes straddled rows: x re-read per row, half speed)
   constexpr bool PAD = TY == GGML_Q1_0;  // Q2_0 measured slower this way (Ternary-Bonsai-8B -1.3%)
-  constexpr int TP = PAD ? (TU + 31) / 32 * 32 : TU, R = mv_rows(TY, K, NM), NT = NM * R * TP, IT = (NT + 31) / 32;
+  // MC (Q1_0 only): one row per warp (padded rows: a lane's units and their order do not depend on R), so the weights of a
+  // row fit in registers while the columns loop
+  constexpr int TP = PAD ? (TU + 31) / 32 * 32 : TU, R = MC ? 1 : mv_rows(TY, K, NM), NT = NM * R * TP, IT = (NT + 31) / 32;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const uint32_t rows = pc.u0, rg = blockIdx.x * MV_WARPS + warp;
   pdl_trigger();
@@ -287,14 +291,21 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
   pdl_wait();
   // the block's copy of x (int8 + scales): coalesced plain loads once, then shared-memory reads in the math
   __shared__ __align__(16) int8_t x8[K]; __shared__ float xd[K / 32], xs[K / 16];
+  // u2 columns (exact / multi passes; 0 or 1: decode): x of column c at a4 + c K, a5 + c K/32 floats, a8 + c K/16 floats,
+  // out at a6 + c u3 floats. The weights stay in registers; each column runs the decode math, so it rounds the same.
+  const uint32_t ncol = MC && pc.u2 > 1 ? pc.u2 : 1;
+#pragma unroll 1  // kept rolled: unrolled, the compiler mixed up the columns' x (Q2_0: wrong columns 1..)
+  for (uint32_t col = 0; col < ncol; col++) {
+  if (col) __syncthreads();  // the previous column's reads of x are done
   {
-    const int4* g8 = ptr<const int4>(pc.a[4]); const float* gd = ptr<const float>(pc.a[5]); const float* gs = ptr<const float>(pc.a[8]);
+    const int4* g8 = ptr<const int4>(pc.a[4] + (uint64_t)col * K); const float* gd = ptr<const float>(pc.a[5]) + (size_t)col * (K / 32);
+    const float* gs = ptr<const float>(pc.a[8]) + (size_t)col * (K / 16);
     for (int i = threadIdx.x; i < K / 16; i += 32 * MV_WARPS) ((int4*)x8)[i] = g8[i];
     for (int i = threadIdx.x; i < K / 32; i += 32 * MV_WARPS) xd[i] = gd[i];
     for (int i = threadIdx.x; i < K / 16; i += 32 * MV_WARPS) xs[i] = gs[i];
   }
   __syncthreads();
-  if (!active) return;
+  if (!active) continue;
   float acc[NM * R];
 #pragma unroll
   for (int a = 0; a < NM * R; a++) acc[a] = 0;
@@ -339,7 +350,7 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
 #pragma unroll
     for (int a = 0; a < NM * R; a++) if (a == m * R + r) acc[a] += v;
   }
-  float* O = ptr<float>(pc.a[6]);
+  float* O = ptr<float>(pc.a[6]) + (size_t)col * pc.u3;
 #pragma unroll
   for (int r = 0; r < R; r++) {
     float v = warp_sum(acc[r]);
@@ -348,25 +359,30 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mv(PC pc) {
     uint32_t row = rg * R + r;
     if (lane == 0 && row < rows) O[row] = MODE == 1 ? O[row] + v : v;
   }
+  }
 }
 
 // ---- batched matvec (verify passes): up to MVB_NC token columns per weight read ----
 // Same weights / modes / prefetch as k_mv, one row per warp; x read from global (L1/L2) per column: a4 x8 [nc][K],
 // a5 xd [nc][K/32], a8 xs16 [nc][K/16] (k_quant_rows output); out a6 [nc][u3]; u2 = nc (1..MVB_NC).
 constexpr int MVB_NC = 8;
-template <int TY, int MODE, int K, int MV_WARPS>
+// XM (exact passes): a lane takes the same units of a row as in k_mv (whose warps hold R rows: row r of matrix m starts at
+// lane ((m R + r) TP) % 32), in the same order, so each column rounds exactly as the decode matvec. Otherwise units start
+// at lane 0 of each matrix's row (faster where rows straddle lanes in k_mv).
+template <int TY, int MODE, int K, int MV_WARPS, bool XM = true>
 __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
   constexpr int NB = K / 256, U = mv_units(TY), TU = NB * U, NM = MODE >= 2 ? 2 : 1, LD = mv_loads(TY);
-  constexpr int NT = NM * TU, IT = (NT + 31) / 32;
+  constexpr int TP = TY == GGML_Q1_0 ? (TU + 31) / 32 * 32 : TU, R = mv_rows(TY, K, NM), IU = (TU + 31) / 32, IT = XM ? NM * IU : (NM * TU + 31) / 32;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const uint32_t rows = pc.u0, row = blockIdx.x * MV_WARPS + warp, nc = pc.u2, ldo = pc.u3;
   pdl_trigger();
   const bool active = row < rows;
   uint4 w[IT][LD]; uint16_t dd[IT];
+  auto mat = [&](int i) { return XM ? i / IU : (lane + 32 * i) / TU; };  // matrix of a lane's i-th unit, and the unit
+  auto unit = [&](int i) { return XM ? ((lane - (int)(((i / IU * R + row % R) * TP) & 31)) & 31) + 32 * (i % IU) : (lane + 32 * i) % TU + (lane + 32 * i >= NM * TU ? TU : 0); };
 #pragma unroll
   for (int i = 0; i < IT; i++) {
-    int t = lane + 32 * i; if (t >= NT || !active) continue;
-    int m = t / TU, u = t % TU;
+    const int m = mat(i), u = unit(i); if (u >= TU || !active) continue;
     size_t blk = (size_t)row * NB + u / U;
     if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) { lowbit_load<TY>(w[i], dd[i], m ? pc.a[2] : pc.a[0], m ? pc.a[3] : pc.a[1], row, NB, u); continue; }
     if (TY == GGML_Q4_K) {
@@ -386,8 +402,8 @@ __global__ void __launch_bounds__(32 * MV_WARPS) k_mvb(PC pc) {
   for (int c = 0; c < MVB_NC; c++) for (int a = 0; a < NM; a++) acc[c][a] = 0;
 #pragma unroll
   for (int i = 0; i < IT; i++) {
-    int t = lane + 32 * i; if (t >= NT) continue;
-    int m = t / TU, u = t % TU, b = u / U, ui = u % U;
+    const int m = mat(i), u = unit(i); if (u >= TU) continue;
+    const int b = u / U, ui = u % U;
     if constexpr (TY == GGML_Q3_K || TY == GGML_Q1_0 || TY == GGML_Q2_0 || TY == GGML_Q4_0 || TY == GGML_Q8_0) {
 #pragma unroll
       for (int c = 0; c < MVB_NC; c++) {
@@ -716,12 +732,13 @@ __global__ void __launch_bounds__(HD) k_attn_merge(PC pc) {
 // ---- Gated DeltaNet (Qwen3.5 linear attention) ----
 // Step 1: causal depthwise conv (4 taps) + SiLU per channel over T tokens. a0 in [T][C], a1 taps [C][4] (tap 0 = oldest),
 // a2 state [C][3] (last 3 inputs, oldest first), a3 out [T][C]; u0 C, u1 T, u2 = 1: leave the state (verify pass).
-template <bool MULTI>  // MULTI: compile-time, so the plain form compiles exactly as before (bit-identical results)
+// Multi pass (a4 != 0, bytes per slot): block y = row y of its own sequence (one token), state of slot rt[y]. One code
+// path for both forms (runtime switch), so a multi row rounds exactly as its decode step.
 static __global__ void __launch_bounds__(256) k_gdn_conv(PC pc) {
   pdl_trigger(); pdl_wait();
   const uint32_t c = blockIdx.x * 256 + threadIdx.x, C = pc.u0; if (c >= C) return;
   const float* X = ptr<const float>(pc.a[0]); const float4 w = ptr<const float4>(pc.a[1])[c]; float* S = ptr<float>(pc.a[2]); float* O = ptr<float>(pc.a[3]);
-  if constexpr (MULTI) {  // multi pass: block y = row y of its own sequence (one token), state of slot rt[y] (a4: bytes per slot)
+  if (pc.a[4]) {
     const uint32_t y = blockIdx.y; X += (size_t)y * C; O += (size_t)y * C; S = ptr<float>(pc.a[2] + (uint64_t)c_rt[3 * y + 2] * pc.a[4]);
   }
   float s0 = S[c * 3], s1 = S[c * 3 + 1], s2 = S[c * 3 + 2];
@@ -738,8 +755,7 @@ static __global__ void __launch_bounds__(256) k_gdn_conv(PC pc) {
 // a0 conv out [T][C] (q of key head kh at kh*128, k at 128 NKH + kh*128, v at 256 NKH + h*128), a1 beta_raw [T][NVH]
 // (alpha_raw at a1 + u2 floats), a2 [dt_bias NVH | A NVH | norm w 128], a3 z [T][128 NVH], a4 state, a5 out [T][128 NVH].
 // u0 T, u1 NKH, u3 = 1: leave the state (verify pass), f0 eps. Value head h reads key head h % NKH (as ggml does).
-template <bool MULTI>
-static __global__ void __launch_bounds__(256) k_gdn_step(PC pc) {
+static __global__ void __launch_bounds__(256) k_gdn_step(PC pc) {  // multi pass: a6 != 0 (as k_gdn_conv)
   pdl_trigger(); pdl_wait();
   __shared__ float qs[128], ks[128], red[8], part[2][128];
   const uint32_t NVH = gridDim.x, NKH = pc.u1, KD = 128 * NKH, VD = 128 * NVH, C = 2 * KD + VD;
@@ -747,7 +763,7 @@ static __global__ void __launch_bounds__(256) k_gdn_step(PC pc) {
   const float* X = ptr<const float>(pc.a[0]); const float* BA = ptr<const float>(pc.a[1]); const float* P = ptr<const float>(pc.a[2]);
   const float* Z = ptr<const float>(pc.a[3]); float* St = ptr<float>(pc.a[4]); float* O = ptr<float>(pc.a[5]);
   uint32_t t0 = 0, t1 = pc.u0;
-  if constexpr (MULTI) { t0 = blockIdx.y; t1 = t0 + 1; St = ptr<float>(pc.a[4] + (uint64_t)c_rt[3 * t0 + 2] * pc.a[6]); }  // multi pass: row y, its slot's state (a6: bytes per slot)
+  if (pc.a[6]) { t0 = blockIdx.y; t1 = t0 + 1; St = ptr<float>(pc.a[4] + (uint64_t)c_rt[3 * t0 + 2] * pc.a[6]); }  // multi pass: row y, its slot's state (a6: bytes per slot)
   float s[64];
   const size_t sb = ((size_t)h * 128 + hf * 64) * 128 + j;
 #pragma unroll

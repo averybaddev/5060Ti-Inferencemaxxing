@@ -58,7 +58,8 @@ tools/check_all.sh [dump_dir]                        # every test model, every p
 ## Server (OpenAI API)
 ```
 build/ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--parallel N] [--spec 0-3] [--draft D.gguf] [--mtp M.gguf]
-                  [--alias name] [--reasoning-format deepseek|none]   # OURS_CTX: context per user (default 4096)
+                  [--cache-ram MiB] [--mmproj vision.gguf] [--alias name] [--reasoning-format deepseek|none]
+                  # OURS_CTX: context per user (default 4096)
 ```
 `GET /health`, `/props`, `/v1/models`, `POST /v1/chat/completions`, `/v1/completions` (text or token ids), llama-server's
 native `/completion` (stream or not, `stream_options.include_usage`, `stop`, `max_tokens` / `n_predict`, `temperature` /
@@ -68,11 +69,22 @@ llama-server does (one string, special tokens parsed).
 `--parallel N` (as llama-server `-np N -kvu`): N generations at once. The KV cache is one pool of `OURS_CTX * N`
 positions in 256-position pages; one sequence may use all of it. Plain decode steps of all generating slots run as one
 batched pass (each weight read once); prompts are taken in arrival order, in 128-token pieces while others generate.
-Speculative decoding (n-gram, plus the draft model with `--draft`, which needs `--parallel 1`) while one generation runs.
+Speculative decoding: n-gram, plus the draft model with `--draft` (needs `--parallel 1`). While one generation runs, its
+drafts get verify passes of their own; while several run, up to 4 n-gram / MTP draft tokens per slot ride along in the
+shared batched pass (not Qwen3.5, whose DeltaNet rows run one token per slot).
 `--mtp <drafter.gguf>` (Gemma 4): the model's MTP drafter (`gemma4-assistant` GGUF, e.g. `gemma-4-E2B-it-qat-MTP-Q4_0.gguf`)
-drafts up to 4 tokens per step (`OURS_MTP_N`) from the target's own KV cache and hidden state; works with `--parallel`
-(drafts while one generation runs). `ours tfcheck <model> <prompt.tok> <gen.tok>` checks that every generated token is the
-plain decode step's pick (speculative output may differ only at near-ties).
+drafts up to 4 tokens per step (`OURS_MTP_N`) from the target's own KV cache and hidden state.
+Temperature 0 is exact: draft checks and shared passes run every row through the decode step's own math (the matvecs
+are built without FMA contraction), so a greedy answer is bit for bit the plain decode answer, whatever the drafting,
+timing or other users (`ours tfcheck <model> <prompt.tok> <gen.tok>`: every generated token is the plain decode pick;
+`OURS_EXACT=1 OURS_VERIFY=T ours check ...`: verify rows identical to decode). Sampled requests keep the faster batched
+kernels for their own draft checks.
+`--mmproj <vision.gguf>` (Gemma 4): image input (`image_url` content parts, base64 `data:` URLs), encoded on the CPU by
+llama.cpp's mtmd (`--mmproj-threads 6`, `--image-min-tokens` / `--image-max-tokens`); the image rows enter the model as
+input embeddings; encoded images are cached (16), and a follow-up turn reuses the prompt cache through them.
+`--cache-ram MiB` (default 8192, `-1` no limit, `0` off; llama-server's `-cram`): a sequence whose slot goes to another
+prompt, or whose pages are taken, is kept in host RAM (KV pages, Qwen3.5 recurrent state and checkpoint); a later prompt
+that continues it more than its slot's own cache does gets it back instead of a prefill.
 Each slot keeps its history as a prompt cache (Qwen3.5: plus a recurrent-state checkpoint 16 tokens before each prompt's
 end, so a chat's next turn reuses it); idle slots' pages are taken least recently used first. A full pool ends a request
 with llama-server's "Context size has been exceeded." error; a client that leaves stops its prompt processing. Tokenizer and chat template come from libllama
@@ -84,7 +96,9 @@ with llama-server's "Context size has been exceeded." error; a client that leave
   `OURS_SEED`: sampling for `gen` (default greedy).
 
 Testing and debugging only: `OURS_PREFILL=k` makes `check` run the first k positions through the prefill (`OURS_VERIFY=T`: verify passes;
-`OURS_DUMP=file`: our logits rows; `OURS_PAGE_SHUFFLE=1`: scattered KV pages), `OURS_TRACE=1` (no graph, sync after each kernel), `OURS_NO_PDL=1`, `OURS_SKIP=quant,...` (timing only),
+`OURS_DUMP=file`: our logits rows; `OURS_EXACT=1`: verify passes in the exact form; `OURS_PAGE_SHUFFLE=1`: scattered KV pages),
+`ours pfsplit <model> <n> <piece>` (a prompt in pieces gives the same last logits), `OURS_MT_FAST=1` (multitest / multibench: the
+sampled form), `OURS_NOSHARED=1` (no drafts in shared passes), `OURS_SCHEDDBG=1` (prints each shared pass), `OURS_TRACE=1` (no graph, sync after each kernel), `OURS_NO_PDL=1`, `OURS_SKIP=quant,...` (timing only),
 `OURS_KSPLIT` (split-K parts for o/down, default 3), `OURS_GBN` (prefill GEMM token tile, 128), `OURS_GEMM1` (old GEMM),
 `OURS_NO_GLU` (separate gate/up GEMMs + row quantizer instead of the fused gate/up kernel), `OURS_NOCK=1` (no Qwen3.5
 prompt-cache checkpoints), `OURS_VMVH` (largest Qwen3.5 piece run as matvecs, 16), `OURS_MVB1=1` (older Q1_0 batched

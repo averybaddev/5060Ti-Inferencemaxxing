@@ -20,6 +20,24 @@ Every model's logits are checked against llama.cpp (decode, prefill and verify p
 | Bonsai-8B Q1_0 | 4891 | **5803** (+19%) | 230.4 | **236.0** (+2%) |
 | Ternary-Bonsai-8B Q2_0 | 4915 | **4993** (+2%) | 151.4 | **152.7** (+1%) |
 
+## Exact temperature 0, drafts in shared passes, host-RAM cache, images (2026-12-17)
+- Greedy answers are bit for bit plain decoding: `OURS_EXACT=1 OURS_VERIFY=2/7/16/32 ours check` gives logits identical to
+  decode on all 13 test models (int8 KV too); `ours multitest` (multi passes) identical on 6; `ours pfsplit` (a prompt cut
+  into pieces, or a cached prefix + 1..128 new tokens) identical. Server: 4 concurrent greedy chats give the same text as
+  each alone (Gemma E2B + MTP, `--parallel 4`). Decode speed unchanged (Qwen3-4B 125.7 vs 126.5, E2B 191.6 vs 190.4,
+  Bonsai-8B 245.6 vs 244.9, Ternary 148.0 vs 147.9 tok/s); multi passes (sampled) as before or faster (Qwen3-4B 4 rows
+  10.9 vs 11.5 ms); exact multi passes cost more only on Q1_0 (Bonsai-27B 4 rows 94 vs 22 ms: used only with a greedy
+  request in the pass).
+- Drafts in shared passes (E2B + MTP, `--parallel 4`, int8 KV, 300 tokens, tok/s total): 2 users greedy 457 vs 319, 2 users
+  sampled 298 vs 262; 4 users 567 vs 562 greedy, 417 vs 421 sampled (the cost model stops drafting there).
+- `--cache-ram`: 4 long chats through 2 slots, then the first continues: 1340 of 1357 prompt tokens from host RAM (Qwen3-4B;
+  without it 10), Qwen3.5 1304 of 1336 (checkpoint), E2B 1306 of 1322.
+- `--mmproj` (E4B, 280 image tokens): same answers as llama-server / the RX engine (NYT front page, season, two-picture
+  difference); 3 image + 1 text requests at once 4.6 s.
+- Long E2B check (1604 positions) against an F16-weight CPU reference (llama.cpp, the same Q4_0 weights dequantized): ours
+  mean KL 0.0017, max 0.15 (position 469); llama.cpp Q4_0 0.0015, max 0.27 (469). The position-463 spike vs llama.cpp was
+  llama.cpp's (its KL there 0.046, ours 0.004).
+
 ## Gemma 4 E2B / E4B with MTP (2026-12-17)
 Google's QAT Q4_0 files, int8 KV, llama.cpp CUDA b12845 (`-fa on -ctk q8_0 -ctv q8_0`). Server chat answers, greedy, one
 user, tok/s (code edit / summarize / story); MTP drafter = the model's own `gemma-4-*-it-qat-MTP-Q4_0.gguf`.

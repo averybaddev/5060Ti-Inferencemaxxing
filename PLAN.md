@@ -38,6 +38,15 @@ every path; results on all test models, not just one.
    (`--mtp`): E2B 348 / 463 / 316 vs llama.cpp + MTP 297 / 403 / 288. Open: Gemma prompt processing (pp2048 15.4k vs 26.1k:
    a tensor-core prompt attention for the head-dim-512 layers), drafting inside multi-slot passes.
 
+10. (2026-12-17, Miles: fix the quirks, add the missing features) Temperature 0 is exact: matvecs without FMA contraction
+   (mv_*.cu), exact verify / multi passes (k_mvb with the decode matvec's lane units; Q1_0: the decode matvec over T columns;
+   the decode DeltaNet kernels), prompt rows on the same kernels whatever their piece size: greedy answers are bit for bit
+   plain decoding whatever the drafting, batching, other users or prompt cache (13 models). Sampled passes keep fast kernels
+   (mvf_*.cu, tensor-core Q1_0). Drafts inside shared passes (n-gram / MTP, up to 8 rows): 2 users E2B + MTP +40% greedy,
+   +15% sampled; 4 users on par. MTP draft graphs per slot (a slot other than 0 read slot 0's KV). Image input (--mmproj),
+   host-RAM prompt cache (--cache-ram). The long-E2B "outlier" (position 463) is llama.cpp's own rounding: vs an F16-weight
+   CPU reference, ours mean KL 0.0017 / max 0.15, llama.cpp Q4_0 0.0015 / 0.27.
+
 ## Later (Miles, 2026-12-13)
 - Hybrid prompt processing: find out what llama.cpp's prefill does better (its MMQ kernels: stream-K, tile shapes,
   int8 smem layout, q8_1 quantization; flash attention) and use its techniques (or its kernels, MIT license) for

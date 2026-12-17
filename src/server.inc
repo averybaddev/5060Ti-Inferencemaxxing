@@ -1,13 +1,18 @@
-// OpenAI-compatible HTTP server (Step 6, ported from 6400LLMaxxing's, minus images). Built into ours-server only (OURS_SERVER), included by engine.cu.
+// OpenAI-compatible HTTP server (Step 6, ported from 6400LLMaxxing's). Built into ours-server only (OURS_SERVER), included by engine.cu.
 // Tokenizer from libllama (vocabulary only, no weights), chat template from libllama-common (Jinja, as llama-server; the
 // rendered prompt is tokenized as one string with special tokens, as llama-server does); HTTP is cpp-httplib, JSON nlohmann.
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 //   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
-//   No image input: --mmproj is refused at start, image / audio / video content parts with a 400.
+//   [--mtp drafter.gguf]: Gemma 4's MTP drafter as a draft source too (with --spec 1 or 3)
+//   [--cache-ram MiB] (default 8192, -1: no limit, 0: off; as llama-server): a sequence whose KV pages are taken, or whose
+//   slot goes to another prompt, is kept in host RAM; a later prompt that continues it gets it back instead of a prefill
+//   [--mmproj file.gguf] [--mmproj-threads 6] [--image-min-tokens N] [--image-max-tokens N]: image input (chat content parts {"type": "image_url", "image_url": {"url":
+//   "data:image/...;base64,..."}}), encoded by llama.cpp's mtmd on the CPU (the card keeps its memory for the text model). Gemma 4 only.
 //   [--parallel N] (default 1, read by main before load) generations at once, sharing one KV pool of OURS_CTX x N positions;
 //   one sequence may use the whole pool (llama-server -kvu). [--kv-pool tokens] is accepted and ignored. Their decode steps
-//   run as one batched pass; speculation only while one runs. A request waits while all slots are busy.
+//   run as one batched pass, with a few n-gram / MTP draft tokens per slot riding along (not Qwen3.5). A request waits while all
+//   slots are busy.
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not), POST /completion
 // (llama-server's own: prompt as a string or token ids, n_predict, cache_prompt, ignore_eos; its response and timings).
 // Sampling as llama-server: request fields temperature / top_k / top_p / min_p / seed, defaults from the command line
@@ -19,6 +24,8 @@
 #include <nlohmann/json.hpp>
 #include "llama.h"
 #include "chat.h"  // llama.cpp common: the model's Jinja chat template, rendered exactly as llama-server does
+#include "mtmd.h"  // llama.cpp's multimodal library: image -> the model's input embedding rows (vision encoder, on the CPU)
+#include "mtmd-helper.h"
 #undef die  // common.h's macro would shadow the engine's die()
 #include <mutex>
 #include <csignal>
@@ -71,13 +78,13 @@ struct Vocab {
   // assistant tool_calls), tools / tool_choice / parallel_tool_calls, chat_template_kwargs (each key to the template;
   // enable_thinking bool), reasoning_effort (checked against the template's levels, "none" = no thinking). Returns the
   // prompt tokens; sess parses the reply. Throws on bad input.
-  std::vector<int32_t> chat(const json& body, common_reasoning_format rf, std::shared_ptr<common_chat_session>& sess) {
+  std::vector<int32_t> chat(const json& body, common_reasoning_format rf, std::shared_ptr<common_chat_session>& sess, std::vector<Media>& media) {
     if (!tmpls) tmpls = common_chat_templates_init(m, "");
     const auto caps = common_chat_templates_get_caps(tmpls.get());
     common_chat_templates_inputs in; in.use_jinja = true; in.add_generation_prompt = true; in.enable_thinking = true; in.reasoning_format = rf;
     if (!body.contains("messages") || !body["messages"].is_array()) throw std::runtime_error("messages must be an array");
-    no_media(body["messages"]);
-    in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(body["messages"].dump()));
+    std::vector<std::vector<unsigned char>> files;
+    in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(take_images(body["messages"], files).dump()));
     const json tools = body.value("tools", json());
     if (tools.is_array() && !tools.empty()) in.tools = common_chat_tools_parse_oaicompat(common_json::parse(tools.dump()));
     in.tool_choice = common_chat_tool_choice_parse_oaicompat(common_json::parse(body.value("tool_choice", json("auto")).dump()), in.tools);
@@ -110,19 +117,115 @@ struct Vocab {
     sess = std::make_shared<common_chat_session>(tmpls.get(), v, in);
     // as llama-server: the rendered prompt as one string, special tokens parsed (templates may build a tag from pieces,
     // e.g. Phi-3's '<|' + role + '|>', so the template / input split cannot decide what is special)
+    if (!files.empty()) return with_images(*sess, files, media);
     return tokenize(sess->prompt().str(), true, true);
   }
   bool eog(int32_t t) { return llama_vocab_is_eog(v, t); }
-  // No image / audio / video input in this engine: such content parts are a clear 400 (llama-server's wording).
-  static void no_media(const json& msgs) {
+  // Images (--mmproj): each image_url part becomes a marker in the template's text; the prompt is then split into text and
+  // image chunks by mtmd (with the model's image start / end tokens), and each image is encoded into embedding rows.
+  mtmd_context* mctx = nullptr; std::mutex mmu; uint32_t n_embd = 0;  // mmu: one encode at a time (mtmd keeps its output in the context)
+  std::map<std::string, std::pair<uint64_t, std::vector<float>>> enc;  // encoded images by id (hash), with their last use; kept: 16
+  uint64_t enc_tick = 0;
+  static constexpr const char* MARKER = "<__ours_media_5c1f__>";
+  void load_mmproj(const std::string& path, uint32_t d, int threads, int min_tok, int max_tok) {
+    mtmd_context_params p = mtmd_context_params_default(); p.use_gpu = false; p.n_threads = threads; p.print_timings = false; p.media_marker = MARKER;
+    p.image_min_tokens = min_tok; p.image_max_tokens = max_tok;  // -1: llama.cpp's default per model (Gemma 4: 280 of up to 1120)
+    mctx = mtmd_init_from_file(path.c_str(), m, p);
+    if (!mctx) die("--mmproj: cannot load the vision model");
+    if (!mtmd_support_vision(mctx)) die("--mmproj: the file has no vision encoder");
+    if (mtmd_decode_use_mrope(mctx)) die("--mmproj: models with M-RoPE image positions are not supported");
+    n_embd = d;
+  }
+  // Content parts of every message: image_url (data: URL or raw base64) -> marker text part, its bytes to files.
+  json take_images(json msgs, std::vector<std::vector<unsigned char>>& files) {
     for (auto& msg : msgs) {
       if (!msg.is_object() || !msg.contains("content") || !msg["content"].is_array()) continue;
       for (auto& part : msg["content"]) {
         const std::string type = part.is_object() ? part.value("type", "") : "";
         if (type == "input_audio" || type == "input_video" || type == "video_url") throw std::runtime_error("audio / video input is not supported");
-        if (type == "image_url") throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+        if (type != "image_url") continue;
+        if (!mctx) throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+        const json& iu = part.value("image_url", json::object());
+        std::string url = iu.is_object() ? iu.value("url", "") : iu.is_string() ? iu.get<std::string>() : "";
+        if (url.rfind("data:", 0) == 0) {
+          size_t comma = url.find(',');
+          if (comma == std::string::npos || url.compare(5, 6, "image/") != 0 || url.substr(0, comma).find("base64") == std::string::npos)
+            throw std::runtime_error("image_url: only base64 data:image/... URLs are accepted");
+          url = url.substr(comma + 1);
+        } else if (url.rfind("http", 0) == 0 || url.rfind("file:", 0) == 0) throw std::runtime_error("image_url: only base64 data URLs are accepted");
+        files.push_back(b64(url));
+        if (files.back().empty()) throw std::runtime_error("image_url: invalid base64");
+        part = json{{"type", "media_marker"}, {"text", MARKER}};
       }
     }
+    return msgs;
+  }
+  static std::vector<unsigned char> b64(const std::string& s) {
+    static int8_t t[256]; static bool init = false;
+    if (!init) { memset(t, -1, sizeof t); const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; i++) t[(unsigned char)a[i]] = i; t['-'] = 62; t['_'] = 63; init = true; }
+    std::vector<unsigned char> out; uint32_t acc = 0; int bits = 0;
+    for (unsigned char c : s) {
+      if (c == '=' ) break;
+      if (t[c] < 0) { if (isspace(c)) continue; return {}; }
+      acc = (acc << 6) | t[c]; bits += 6;
+      if (bits >= 8) { bits -= 8; out.push_back((acc >> bits) & 0xFF); }
+    }
+    return out;
+  }
+  // The prompt parts with images: tokens, with negative ids (from the image's hash) on image rows, and each image's rows.
+  std::vector<int32_t> with_images(const common_chat_session& sess, const std::vector<std::vector<unsigned char>>& files, std::vector<Media>& media) {
+    std::vector<std::unique_ptr<mtmd_bitmap, void (*)(mtmd_bitmap*)>> bms;
+    for (auto& f : files) {
+      mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(mctx, f.data(), f.size(), false, mtmd_helper_init_opt_default());
+      if (!w.bitmap) throw std::runtime_error("image_url: cannot decode the image");
+      bms.emplace_back(w.bitmap, mtmd_bitmap_free);
+    }
+    std::vector<mtmd_input_text> texts; std::vector<mtmd_input_part> parts; std::vector<std::string> keep;
+    std::vector<std::pair<int, size_t>> order;  // (0 text index | 1 bitmap index)
+    size_t nb = 0; const std::string mk = MARKER, all = sess.prompt().str();  // as llama-server: one string, special tokens parsed
+    for (size_t p = 0;;) {
+      size_t q = all.find(mk, p);
+      std::string seg = all.substr(p, q == std::string::npos ? std::string::npos : q - p);
+      if (!seg.empty()) { keep.push_back(seg); texts.push_back({nullptr, 0, true, true}); order.push_back({0, texts.size() - 1}); }
+      if (q == std::string::npos) break;
+      if (nb >= bms.size()) throw std::runtime_error("more image markers than images");
+      order.push_back({1, nb++}); p = q + mk.size();
+    }
+    if (nb != bms.size()) throw std::runtime_error("the chat template dropped an image");
+    for (size_t i = 0; i < texts.size(); i++) { texts[i].text = keep[i].c_str(); texts[i].text_len = keep[i].size(); }
+    for (auto& [kind, i] : order) parts.push_back(kind == 0 ? mtmd_input_part{&texts[i], nullptr} : mtmd_input_part{nullptr, bms[i].get()});
+    std::vector<const mtmd_input_part*> pp; for (auto& x : parts) pp.push_back(&x);
+    std::unique_ptr<mtmd_input_chunks, void (*)(mtmd_input_chunks*)> chunks(mtmd_input_chunks_init(), mtmd_input_chunks_free);
+    if (mtmd_tokenize_from_parts(mctx, chunks.get(), pp.data(), pp.size(), true) != 0) throw std::runtime_error("cannot tokenize the prompt with its images");
+    std::vector<int32_t> toks;
+    for (size_t c = 0; c < mtmd_input_chunks_size(chunks.get()); c++) {
+      const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks.get(), c);
+      if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+        size_t n = 0; const llama_token* t = mtmd_input_chunk_get_tokens_text(ch, &n); toks.insert(toks.end(), t, t + n); continue;
+      }
+      if (mtmd_input_chunk_get_type(ch) != MTMD_INPUT_CHUNK_TYPE_IMAGE) throw std::runtime_error("only image input is supported");
+      const size_t n = mtmd_input_chunk_get_n_tokens(ch);
+      if ((size_t)mtmd_input_chunk_get_n_pos(ch) != n) throw std::runtime_error("image positions differ from its token count: not supported");
+      Media md; md.pos = toks.size(); md.n = n; md.emb.resize(n * n_embd);
+      {  // the same image again (a follow-up turn): its rows from the cache, not the CPU encoder
+        std::lock_guard<std::mutex> lk(mmu);
+        const char* cid = mtmd_input_chunk_get_id(ch); const std::string id = cid ? cid : "";
+        auto it = id.empty() ? enc.end() : enc.find(id);
+        if (it != enc.end() && it->second.second.size() == md.emb.size()) { md.emb = it->second.second; it->second.first = ++enc_tick; }
+        else {
+          if (mtmd_encode_chunk(mctx, ch) != 0) throw std::runtime_error("image encoding failed");
+          memcpy(md.emb.data(), mtmd_get_output_embd(mctx), md.emb.size() * 4);
+          if (!id.empty()) {
+            if (enc.size() >= 16) enc.erase(std::min_element(enc.begin(), enc.end(), [](auto& a, auto& b) { return a.second.first < b.second.first; }));
+            enc[id] = {++enc_tick, md.emb};
+          }
+        }
+      }
+      uint64_t hsh = 1469598103934665603ull; for (const char* q = mtmd_input_chunk_get_id(ch); q && *q; q++) hsh = (hsh ^ (unsigned char)*q) * 1099511628211ull;
+      for (size_t i = 0; i < n; i++) toks.push_back(-1 - (int32_t)((hsh + i * 0x9E3779B97F4A7C15ull) >> 34));  // the same image: the same ids (prompt cache)
+      media.push_back(std::move(md));
+    }
+    return toks;
   }
 };
 
@@ -142,7 +245,7 @@ static size_t utf8_whole(const std::string& s) {
 static const std::string ctx_full = R"({"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}})";
 
 static int serve(Engine& e, int argc, char** argv) {
-  std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek"; int port = 8090; int spec = -1;
+  std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek", mmproj; int port = 8090; int spec = -1, mm_threads = 6, img_min = -1, img_max = -1; long long cache_ram = 8192;  // 6: llama-server's default (physical cores)
   double d_temp = 0.8, d_top_p = 0.95, d_min_p = 0.05; int d_top_k = 40; long long d_seed = -1;  // llama-server's defaults
   // as llama-server: the model's own recommendations (GGUF general.sampling.*) replace those defaults; the command line wins
   auto meta = [&](const char* k, double& v) { auto it = e.g.num.find(std::string("general.sampling.") + k); if (it != e.g.num.end()) v = it->second; };
@@ -152,8 +255,9 @@ static int serve(Engine& e, int argc, char** argv) {
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
     else if (k == "--draft") draft = v; else if (k == "--alias") alias = v;
     else if (k == "--parallel" || k == "--kv-pool" || k == "--mtp") {}  // read at load (main)
-    else if (k == "--mmproj") die("--mmproj: image input is not supported by this engine");
-    else if (k == "--mmproj-threads" || k == "--image-min-tokens" || k == "--image-max-tokens") {}  // only mean something with --mmproj
+    else if (k == "--mmproj") mmproj = v; else if (k == "--mmproj-threads") mm_threads = std::max(1, atoi(v.c_str()));
+    else if (k == "--image-min-tokens") img_min = atoi(v.c_str()); else if (k == "--image-max-tokens") img_max = atoi(v.c_str());
+    else if (k == "--cache-ram" || k == "-cram") cache_ram = atoll(v.c_str());
     else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());
     else if (k == "--top-k") d_top_k = atoi(v.c_str()); else if (k == "--min-p") d_min_p = atof(v.c_str()); else if (k == "--seed") d_seed = atoll(v.c_str());
     else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none" && v != "auto") die("--reasoning-format: deepseek, auto or none"); }
@@ -163,6 +267,11 @@ static int serve(Engine& e, int argc, char** argv) {
   if (spec >= 2 && draft.empty()) die("--spec 2/3 need --draft");
   if (!draft.empty() && e.NSLOT > 1) die("--draft needs --parallel 1");
   Vocab vocab(argv[2]);
+  if (!mmproj.empty()) {
+    if (!e.gemma) die("--mmproj: image input is implemented for Gemma 4 only");
+    if (!draft.empty()) die("--mmproj: not with --draft (the draft model cannot read image rows)");
+    vocab.load_mmproj(mmproj, e.D, mm_threads, img_min, img_max); fprintf(stderr, "vision: %s (CPU, %d threads)\n", mmproj.c_str(), mm_threads);
+  }
   Sched S(e);  // one generator per slot, sharing the GPU through S
   std::vector<std::unique_ptr<Generator>> gens;
   for (uint32_t i = 0; i < e.NSLOT; i++) { gens.emplace_back(new Generator(e, spec, draft.empty() ? nullptr : draft.c_str(), &S, i)); gens[i]->lazy_draft = true; }  // lazy: first token before the draft model's catch-up
@@ -172,10 +281,12 @@ static int serve(Engine& e, int argc, char** argv) {
     e.cur_slot = 0;
     if (!S.reserve(0, Engine::VT + 1)) die("KV pool too small");
     G.calibrate(0, 0, 1); e.release(0, 0);
-    for (auto& g : gens) { if (g.get() == &G) continue; std::copy(std::begin(G.cost), std::end(G.cost), g->cost); std::copy(std::begin(G.alpha), std::end(G.alpha), g->alpha); g->dcost = G.dcost; }
+    for (auto& g : gens) { if (g.get() == &G) continue; std::copy(std::begin(G.cost), std::end(G.cost), g->cost); std::copy(std::begin(G.xcost), std::end(G.xcost), g->xcost); std::copy(std::begin(G.alpha), std::end(G.alpha), g->alpha); g->dcost = G.dcost; g->mcost = G.mcost; }
   }
-  if (e.NSLOT > 1) e.prewarm_multi();  // multi-slot passes recorded now (no allocation may happen once requests run)
+  if (e.NSLOT > 1) { e.prewarm_multi(); if (spec) S.calibrate_multi(); }  // multi-slot passes recorded (no allocation may happen once requests run), timed
   S.drop = [&](uint32_t s) { gens[s]->forget(); };
+  S.park = [&](uint32_t s, Parked& p) { return gens[s]->park_save(p); };
+  S.park_cap = cache_ram < 0 ? SIZE_MAX : (size_t)cache_ram << 20;  // MiB, as llama-server (-1: no limit, 0: off)
   S.cached = [&](uint32_t s, const std::vector<int32_t>& p) { return gens[s]->cached(p); };
   S.start();
   httplib::Server srv;
@@ -236,7 +347,7 @@ static int serve(Engine& e, int argc, char** argv) {
   srv.Get("/props", [&, model_path](const httplib::Request&, httplib::Response& res) {
     json j = {{"default_generation_settings", {{"n_ctx", e.maxctx}, {"params", {{"temperature", d_temp}, {"top_p", d_top_p}, {"top_k", d_top_k}, {"min_p", d_min_p}, {"seed", d_seed}}}}},
               {"total_slots", e.NSLOT}, {"model_alias", alias}, {"model_path", model_path},
-              {"modalities", {{"vision", false}, {"video", false}, {"audio", false}}},
+              {"modalities", {{"vision", vocab.mctx != nullptr}, {"video", false}, {"audio", false}}},
               {"chat_template", vocab.tmpl_source()}, {"build_info", "ours (5060Ti-Inferencemaxxing)"}, {"is_sleeping", false}};
     res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
   });
@@ -266,12 +377,12 @@ static int serve(Engine& e, int argc, char** argv) {
     auto fail = [&](int code, const std::string& msg) {
       res.status = code; res.set_content(json{{"error", {{"message", msg}, {"type", "invalid_request_error"}}}}.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     };
-    json body; std::vector<int32_t> prompt; std::shared_ptr<common_chat_session> sess;
+    json body; std::vector<int32_t> prompt; std::shared_ptr<common_chat_session> sess; std::vector<Media> media;
     try {
       body = json::parse(req.body);
-      if (chat) prompt = vocab.chat(body, common_reasoning_format_from_name(rformat), sess); else prompt = prompt_tokens(body.at("prompt"));
+      if (chat) prompt = vocab.chat(body, common_reasoning_format_from_name(rformat), sess, media); else prompt = prompt_tokens(body.at("prompt"));
     } catch (const std::exception& ex) { return fail(400, std::string("bad request: ") + ex.what()); }
-    if (getenv("OURS_DEBUG_PROMPT")) { fprintf(stderr, "prompt (%zu):", prompt.size()); for (int32_t t : prompt) fprintf(stderr, " %d:%s", t, vocab.piece(t, true).c_str()); fprintf(stderr, "\n"); }
+    if (getenv("OURS_DEBUG_PROMPT")) { fprintf(stderr, "prompt (%zu):", prompt.size()); for (int32_t t : prompt) fprintf(stderr, " %d:%s", t, t >= 0 ? vocab.piece(t, true).c_str() : "<img>"); fprintf(stderr, "\n"); }
     uint32_t room = e.maxctx > prompt.size() + Engine::VT ? e.maxctx - prompt.size() - Engine::VT : 0;
     if (prompt.empty() || room == 0) return fail(400, "prompt is empty or does not fit the context (" + std::to_string(e.maxctx) + " tokens)");
     uint32_t maxt = room;
@@ -382,7 +493,7 @@ static int serve(Engine& e, int argc, char** argv) {
           const uint32_t d = cur->pdone; if (d == shown || !side) return; shown = d;
           (*side)(json{{"prompt_progress", {{"total", prompt.size()}, {"cache", cur->live.cached}, {"processed", d}, {"time_ms", (int64_t)((now() - cur->pt0) * 1e3)}}}});
         };
-        st = cur->generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr, reuse, cancel, side ? &poll : nullptr);
+        st = cur->generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr, reuse, cancel, side ? &poll : nullptr, &media);
       }
       if (eerr) std::rethrow_exception(eerr);
       if (st.oom || st.cancelled) return;
