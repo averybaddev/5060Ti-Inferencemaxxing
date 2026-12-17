@@ -1336,28 +1336,51 @@ __global__ void __launch_bounds__(32 * G * WT * DS) k_attn_prefill(PC pc) {
     __half* Ks = Kst(b); __half* Vs = Ks + KT * RS;
     for (uint32_t i = threadIdx.x; i < KT * (HD / 8); i += NT) {  // 16-byte pieces: key r, dims 8c..8c+7
       uint32_t r = i / (HD / 8), c = i % (HD / 8), kp = k0 + r; size_t row = (size_t)kvh * ctx + kvcell(sl, min(kp, nk - 1));
-      if (!KV8) {
+      if constexpr (!KV8) {
         const uint32_t n = kp < nk ? 16 : 0;  // src size 0: zero fill
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"((uint32_t)__cvta_generic_to_shared(Ks + r * RS + 8 * c)), "l"(ptr<const uint4>(pc.a[1]) + row * (HD / 8) + c), "r"(n));
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"((uint32_t)__cvta_generic_to_shared(Vs + r * RS + 8 * c)), "l"(ptr<const uint4>(pc.a[2]) + row * (HD / 8) + c), "r"(n));
-      } else {
-#pragma unroll
-        for (int s = 0; s < 2; s++) {
-          uint64_t base = s ? pc.a[2] : pc.a[1]; uint4 kv = make_uint4(0, 0, 0, 0);
-          if (kp < nk) {
-            uint2 q = ptr<const uint2>(base)[row * (HD / 8) + c]; float sc = __half2float(ptr<const __half>(base + (uint64_t)NKV * ctx * HD)[row * (HD / 32) + c / 4]);
-            kv = make_uint4(pack_h2((int8_t)q.x * sc, (int8_t)(q.x >> 8) * sc), pack_h2((int8_t)(q.x >> 16) * sc, (int8_t)(q.x >> 24) * sc),
-                            pack_h2((int8_t)q.y * sc, (int8_t)(q.y >> 8) * sc), pack_h2((int8_t)(q.y >> 16) * sc, (int8_t)(q.y >> 24) * sc));
-          }
-          *(uint4*)((s ? Vs : Ks) + r * RS + 8 * c) = kv;
-        }
       }
     }
     asm volatile("cp.async.commit_group;");
   };
+  // int8 KV: the next tile's raw bytes and scales go to registers before the current tile's math (kvload), and are
+  // converted into the f16 tile after it (kvstore), so the global loads overlap the tensor-core work
+  constexpr int NP = (KT * (HD / 8) + NT - 1) / NT;  // 8-dim pieces per thread
+  uint2 kq[2][KV8 ? NP : 1]; uint16_t ks[2][KV8 ? NP : 1];
+  auto kvload = [&](uint32_t k0) {
+#pragma unroll
+    for (int p = 0; p < NP; p++) {
+      const uint32_t i = threadIdx.x + p * NT, r = i / (HD / 8), c = i % (HD / 8), kp = k0 + r;
+#pragma unroll
+      for (int s = 0; s < 2; s++) { kq[s][p] = make_uint2(0, 0); ks[s][p] = 0; }
+      if (i < KT * (HD / 8) && kp < nk) {
+        const size_t row = (size_t)kvh * ctx + kvcell(sl, kp);
+#pragma unroll
+        for (int s = 0; s < 2; s++) {
+          const uint64_t base = s ? pc.a[2] : pc.a[1];
+          kq[s][p] = ptr<const uint2>(base)[row * (HD / 8) + c]; ks[s][p] = ptr<const uint16_t>(base + (uint64_t)NKV * ctx * HD)[row * (HD / 32) + c / 4];
+        }
+      }
+    }
+  };
+  auto kvstore = [&](int b) {
+    __half* Ks = Kst(b); __half* Vs = Ks + KT * RS;
+#pragma unroll
+    for (int p = 0; p < NP; p++) {
+      const uint32_t i = threadIdx.x + p * NT, r = i / (HD / 8), c = i % (HD / 8);
+      if (i >= KT * (HD / 8)) continue;
+#pragma unroll
+      for (int s = 0; s < 2; s++) {
+        const uint2 q = kq[s][p]; const float sc = h2f(ks[s][p]);  // keys >= nk: 0 (P * NaN of a stale row would be NaN)
+        *(uint4*)((s ? Vs : Ks) + r * RS + 8 * c) = make_uint4(pack_h2((int8_t)q.x * sc, (int8_t)(q.x >> 8) * sc), pack_h2((int8_t)(q.x >> 16) * sc, (int8_t)(q.x >> 24) * sc),
+                                                              pack_h2((int8_t)q.y * sc, (int8_t)(q.y >> 8) * sc), pack_h2((int8_t)(q.y >> 16) * sc, (int8_t)(q.y >> 24) * sc));
+      }
+    }
+  };
   const uint32_t WIN = GEM ? __float_as_uint(pc.f0) : 0u, qf = p0 + t0;  // window: the block's first row sees keys > qf - WIN
   const uint32_t kst = WIN && qf + 1 > WIN ? (qf + 1 - WIN) / KT * KT : 0;
-  issue(kst, 0);
+  if constexpr (KV8) { kvload(kst); kvstore(0); } else issue(kst, 0);
   // Q fragments: rows r0 + g (+8), 8 chunks of 16 dims
   uint32_t qa[HW / 16][4];
   {
@@ -1379,7 +1402,8 @@ __global__ void __launch_bounds__(32 * G * WT * DS) k_attn_prefill(PC pc) {
   const int mi = lane >> 3, rr = lane & 7;
   for (uint32_t k0 = kst, it = 0; k0 < nk; k0 += KT, it++) {
     const int b = it & 1;
-    if (k0 + KT < nk) { issue(k0 + KT, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
+    if constexpr (KV8) { if (k0 + KT < nk) kvload(k0 + KT); }
+    else if (k0 + KT < nk) { issue(k0 + KT, b ^ 1); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
     __syncthreads();
     if (k0 < nkw) {  // warp-uniform: the first row group needs fewer keys
       const __half* Ks = Kst(b); const __half* Vs = Ks + KT * RS;
@@ -1448,6 +1472,7 @@ __global__ void __launch_bounds__(32 * G * WT * DS) k_attn_prefill(PC pc) {
           mma_h16(o[2 * nd], pa[kc], bb0); mma_h16(o[2 * nd + 1], pa[kc], bb1);
         }
     }
+    if constexpr (KV8) { if (k0 + KT < nk) kvstore(b ^ 1); }  // (b ^ 1 was last read in the previous iteration, before its final barrier)
     __syncthreads();  // buffer b is refilled by the next iteration's issue
   }
 #pragma unroll
