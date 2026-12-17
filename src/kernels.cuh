@@ -1507,6 +1507,31 @@ __device__ __forceinline__ float i2f_small(int c) { return __int_as_float(0x4B40
 __device__ __forceinline__ void cp16(void* smem, const void* g) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t)__cvta_generic_to_shared(smem)), "l"(g));
 }
+// GEMM epilogue: the block's tile to O (add: O +=). An add loads all its old values first: written as one read-modify-
+// write per element, the loads waited for the previous store (possible aliasing): one memory latency per element.
+// r0 / t0: this thread's first row / token (rows + 16 mt + 8 (e >> 1), tokens + 8 nt + (e & 1)).
+template <int NT>
+__device__ __forceinline__ void gemm_out(const float (&acc)[2][NT][4], float* O, bool add, uint32_t r0, uint32_t t0, uint32_t rows, uint32_t T, uint32_t ldo) {
+  float old[2][NT][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const uint32_t r = r0 + mt * 16 + (e >> 1) * 8, t = t0 + nt * 8 + (e & 1);
+        old[mt][nt][e] = add && r < rows && t < T ? O[(size_t)t * ldo + r] : 0.f;
+      }
+#pragma unroll
+  for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const uint32_t r = r0 + mt * 16 + (e >> 1) * 8, t = t0 + nt * 8 + (e & 1);
+        if (r < rows && t < T) O[(size_t)t * ldo + r] = add ? old[mt][nt][e] + acc[mt][nt][e] : acc[mt][nt][e];
+      }
+}
 // Fused gate + up epilogue (GLU GEMMs): rows 0..63 of the block's accumulators are gate, 64..127 up (u0 = F); writes
 // silu(gate) * up quantized like k_quant_rows (per 32 of F): a6 x8 [T][F], then at a6 + 32 u2 bytes xd [T][F/32], then
 // x32 = d * sum (u2 = UB * F / 32 floats). The accumulators go through gsm ([128][BN + 8] floats; the K loop is done).
@@ -1669,15 +1694,7 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q4k(PC pc) {
   }
   const bool add = ADD && blockIdx.z == 0;
   float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
-#pragma unroll
-  for (int mt = 0; mt < 2; mt++)
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++)
-#pragma unroll
-      for (int e = 0; e < 4; e++) {
-        uint32_t r = m0 + wm * 32 + mt * 16 + g + (e >> 1) * 8, t = n0 + wn * (BN / 2) + nt * 8 + tg * 2 + (e & 1);
-        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = add ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
-      }
+  gemm_out<NT>(acc, O, add, m0 + wm * 32 + g, n0 + wn * (BN / 2) + tg * 2, rows, T, ldo);
 }
 
 // ---- prefill GEMM for Q1_0 / Q2_0 (same structure as k_gemm_q6k): per K step of 128 the rows' raw bits (Q1_0: one block,
@@ -1808,15 +1825,7 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_lb(PC pc) {
   if constexpr (GLU) { glu_epilogue<BN>(acc, gsm, pc, n0); return; }  // needs [128][BN + 8] floats of dynamic smem
   const bool add = ADD && blockIdx.z == 0;
   float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
-#pragma unroll
-  for (int mt = 0; mt < 2; mt++)
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++)
-#pragma unroll
-      for (int e = 0; e < 4; e++) {
-        uint32_t r = m0 + wm * 32 + mt * 16 + g + (e >> 1) * 8, t = n0 + wn * (BN / 2) + nt * 8 + tg * 2 + (e & 1);
-        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = add ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
-      }
+  gemm_out<NT>(acc, O, add, m0 + wm * 32 + g, n0 + wn * (BN / 2) + tg * 2, rows, T, ldo);
 }
 
 // ---- prefill GEMM v2 for Q6_K (same structure as k_gemm_q4k) ----
@@ -1932,15 +1941,7 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q6k(PC pc) {
   }
   const bool add = ADD && blockIdx.z == 0;
   float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
-#pragma unroll
-  for (int mt = 0; mt < 2; mt++)
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++)
-#pragma unroll
-      for (int e = 0; e < 4; e++) {
-        uint32_t r = m0 + wm * 32 + mt * 16 + g + (e >> 1) * 8, t = n0 + wn * (BN / 2) + nt * 8 + tg * 2 + (e & 1);
-        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = add ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
-      }
+  gemm_out<NT>(acc, O, add, m0 + wm * 32 + g, n0 + wn * (BN / 2) + tg * 2, rows, T, ldo);
 }
 
 // ---- prefill GEMM for Q3_K (k_gemm_q6k with another loader): per K step of 128 (half n of a block) the rows' two units
@@ -2049,13 +2050,5 @@ __global__ void __launch_bounds__(256, MINB) k_gemm_q3k(PC pc) {
   if constexpr (GLU) { glu_epilogue<BN>(acc, gsm, pc, n0); return; }  // needs [128][BN + 8] floats of dynamic smem
   const bool add = ADD && blockIdx.z == 0;
   float* O = blockIdx.z ? ptr<float>(pc.a[8]) + (size_t)(blockIdx.z - 1) * T * ldo : ptr<float>(pc.a[6]);
-#pragma unroll
-  for (int mt = 0; mt < 2; mt++)
-#pragma unroll
-    for (int nt = 0; nt < NT; nt++)
-#pragma unroll
-      for (int e = 0; e < 4; e++) {
-        uint32_t r = m0 + wm * 32 + mt * 16 + g + (e >> 1) * 8, t = n0 + wn * (BN / 2) + nt * 8 + tg * 2 + (e & 1);
-        if (r < rows && t < T) { size_t o = (size_t)t * ldo + r; O[o] = add ? O[o] + acc[mt][nt][e] : acc[mt][nt][e]; }
-      }
+  gemm_out<NT>(acc, O, add, m0 + wm * 32 + g, n0 + wn * (BN / 2) + tg * 2, rows, T, ldo);
 }
