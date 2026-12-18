@@ -102,7 +102,7 @@ sampled form), `OURS_NOSHARED=1` (no drafts in shared passes), `OURS_SCHEDDBG=1`
 `OURS_KSPLIT` (split-K parts for o/down, default 3), `OURS_GBN` (prefill GEMM token tile, 128), `OURS_GEMM1` (old GEMM),
 `OURS_NO_GLU` (separate gate/up GEMMs + row quantizer instead of the fused gate/up kernel), `OURS_NOCK=1` (no Qwen3.5
 prompt-cache checkpoints), `OURS_VMVH` (largest Qwen3.5 piece run as matvecs, 16), `OURS_MVB1=1` (older Q1_0 batched
-matvec), `OURS_PF_DECATT=1` (decode attention for prompts), `OURS_PF_DECATT_F=1` (Gemma head-dim-512 layers only), `OURS_Q40LB=1` (old Q4_0 prompt GEMM), `OURS_DEBUG_PROMPT=1` (server prints prompt token ids).
+matvec), `OURS_MVX0=1` (exact Q1_0 passes: the decode matvec once per column), `OURS_PF_DECATT=1` (decode attention for prompts), `OURS_PF_DECATT_F=1` (Gemma head-dim-512 layers only), `OURS_Q40LB=1` (old Q4_0 prompt GEMM), `OURS_DEBUG_PROMPT=1` (server prints prompt token ids).
 
 ## Prototypes
 `proto/q4k_mv.cu` (Q4_K matvec with PDL), `proto/bandwidth.cu` (memory read peak).

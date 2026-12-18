@@ -55,10 +55,12 @@ What changed (decode speed unchanged, temperature-0 exactness and prompt-split i
   into pieces, or a cached prefix + 1..128 new tokens) identical. Server: 4 concurrent greedy chats give the same text as
   each alone (Gemma E2B + MTP, `--parallel 4`). Decode speed unchanged (Qwen3-4B 125.7 vs 126.5, E2B 191.6 vs 190.4,
   Bonsai-8B 245.6 vs 244.9, Ternary 148.0 vs 147.9 tok/s); multi passes (sampled) as before or faster (Qwen3-4B 4 rows
-  10.9 vs 11.5 ms); exact multi passes cost more only on Q1_0 (Bonsai-27B 4 rows 47 ms, was 94, vs 22 ms sampled: used only with a
-  greedy request in the pass). On Q1_0 models an exact row costs about a decode step (the 1-bit dot products are
-  compute-bound), so greedy requests there do not draft (code_edit, Bonsai-27B: 75 tok/s greedy; sampled requests draft
-  as before). A tensor-core exact Q1_0 path (int8 mma sums, then the decode's float steps) would fix it: open.
+  10.9 vs 11.5 ms); exact multi passes on Q1_0 run on tensor cores too (k_mvx_q1, 2026-12-18): int8 mma gives the decode's integer
+  chunk sums, then the decode's float steps in its order, and the 32-lane butterfly replayed from a stack of partial sums
+  (lanes in bit-reversed order; 4 warps per block each an 8-lane subtree): bit-identical to decode (verify 2..32,
+  multitest 3 / 6 slots, Bonsai-8B / 27B, int8 KV, scattered pages). Bonsai-27B 4 rows 24.5 ms (sampled 21.7; it was 94).
+  Server, 4 greedy users: 147 tok/s total (42 before); greedy drafting works again (gen story 362 tok/s, summarize 127;
+  before the exact mode 569 / 142: exact verify passes of more than 8 rows cost ~14 ms per 8 extra rows).
 - Drafts in shared passes (E2B + MTP, `--parallel 4`, int8 KV, 300 tokens, tok/s total): 2 users greedy 457 vs 319, 2 users
   sampled 298 vs 262; 4 users 567 vs 562 greedy, 417 vs 421 sampled (the cost model stops drafting there).
 - `--cache-ram`: 4 long chats through 2 slots, then the first continues: 1340 of 1357 prompt tokens from host RAM (Qwen3-4B;

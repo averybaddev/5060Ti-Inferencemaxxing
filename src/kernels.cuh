@@ -1199,6 +1199,171 @@ __global__ void __launch_bounds__(32 * MVT_W) k_mvb_q1t(PC pc) {
   }
 }
 
+// ---- exact Q1_0 multi-column matvec on tensor cores (greedy rows of multi / verify passes) ----
+// Rounds every column exactly as the decode matvec k_mv<Q1_0> (PAD layout): there, lane l sums the units u = l + 32 j
+// (j ascending, from 0) of v_u = d_u * t_u, t_u = sum over the unit's 4 chunks (in order) of (2 xd) * s1 - (xs pair), s1
+// the chunk's integer bit . x8 sum, then warp_sum adds the 32 lane sums by a butterfly. Here the s1 are int8 mma sums
+// (exact integers), the float steps are the same operations in the same order (no contraction: __f*_rn), the units go
+// lane by lane in bit-reversed lane order (0, 16, 8, 24, ...), and a stack of partial sums replays the butterfly as lane 0
+// ends it (each level: earlier half + later half). Weights are read once for all columns (up to 8 per group).
+// Contract as k_mv's multi-column form: a0 / a1 bits / d (a2 / a3: up for MODE 2), a4 x8 [nc][K], a5 xd [nc][K/32],
+// a8 xs16 [nc][K/16], a6 out [nc][u3]; u0 rows, u2 nc.
+__host__ __device__ constexpr int brev5(int i) { return ((i & 1) << 4) | ((i & 2) << 2) | (i & 4) | ((i & 8) >> 2) | ((i & 16) >> 4); }
+__device__ __forceinline__ void cp16(void* smem, const void* g) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t)__cvta_generic_to_shared(smem)), "l"(g));
+}
+// x of the exact Q1_0 matvec, permuted once per input (k_xperm), not by every block: a0 xp [col group][chunk][8][4] uint2
+// (bytes of positions 4i+q / 16+4i+q of column g, as k_mvb_q1t stages them), a1 xs [col group][chunk][4] float4 (2 xd
+// and xs pair sum of columns 2q, 2q+1); from a4 x8 [T][K], a5 xd [T][K/32], a8 xs16 [T][K/16]; u0 K, u1 T. Columns up to
+// the group's end are zero-filled. Grid (K/32 chunks / 8, column groups), 256 threads: (chunk, column).
+static __global__ void __launch_bounds__(256) k_xperm(PC pc) {
+  pdl_trigger(); pdl_wait();
+  const uint32_t K = pc.u0, T = pc.u1, NCH = K / 32, cg = blockIdx.y, ch = blockIdx.x * 32 + (threadIdx.x >> 3), col = threadIdx.x & 7, c = cg * 8 + col;
+  if (ch >= NCH) return;
+  uint32_t o[8]; float d2 = 0, s2 = 0;
+  if (c < T) {
+    const int4 x0 = *(const int4*)(ptr<const int8_t>(pc.a[4]) + (size_t)c * K + ch * 32), x1 = *(const int4*)(ptr<const int8_t>(pc.a[4]) + (size_t)c * K + ch * 32 + 16);
+    tr4(x0.x, x0.y, x0.z, x0.w, o); tr4(x1.x, x1.y, x1.z, x1.w, o + 4);
+    d2 = 2.f * ptr<const float>(pc.a[5])[(size_t)c * NCH + ch];
+    const float* xs = ptr<const float>(pc.a[8]) + (size_t)c * (K / 16) + 2 * ch; s2 = __fadd_rn(xs[0], xs[1]);
+  } else for (int k = 0; k < 8; k++) o[k] = 0;
+  uint2* xp = ptr<uint2>(pc.a[0]) + (((size_t)cg * NCH + ch) * 8 + col) * 4;
+#pragma unroll
+  for (int qq = 0; qq < 4; qq++) xp[qq] = make_uint2(o[qq], o[4 + qq]);
+  float* xd = ptr<float>(pc.a[1]) + (((size_t)cg * NCH + ch) * 4 + col / 2) * 4;
+  xd[col & 1] = d2; xd[2 + (col & 1)] = s2;
+}
+// k_mvx_q1 shape: RT 16-row tiles per block (registers)
+__host__ __device__ constexpr int mvx_rt(int mode, int K) { return mode != 2 && (K / 128 + 31) / 32 <= 2 ? 2 : 1; }
+template <int MODE, int K>
+__global__ void __launch_bounds__(128) k_mvx_q1(PC pc) {
+  // block = 16 RT rows; warp w takes lanes i = 8w .. 8w+7 (bit-reversed order): an 8-lane subtree; the 4 subtrees are then
+  // added as the butterfly does ((w0 + w1) + (w2 + w3)). Each warp copies its lanes' permuted x (k_xperm output: a4 xp,
+  // a5 xs) to shared memory by cp.async, the next lane's during the current one's math (double-buffered if it fits).
+  constexpr int TU = K / 128, NM = MODE == 2 ? 2 : 1, JM = (TU + 31) / 32, RT = mvx_rt(MODE, K), NB = JM <= 2 ? 2 : 1, NCH = K / 32;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
+  const uint32_t rows = pc.u0, ncol = pc.u2, ldo = pc.u3, r0 = blockIdx.x * 16 * RT;
+  uint32_t rr_[RT][2];
+#pragma unroll
+  for (int rt = 0; rt < RT; rt++) { rr_[rt][0] = min(r0 + 16 * rt + g, rows - 1); rr_[rt][1] = min(r0 + 16 * rt + g + 8, rows - 1); }
+  pdl_trigger();
+  uint4 w[2][JM][NM][RT][2]; uint16_t dw[2][JM][NM][RT][2];  // this lane's units / the next lane's (prefetch)
+  auto loadw = [&](int b, int l) {
+#pragma unroll
+    for (int j = 0; j < JM; j++) {
+      const int u = l + 32 * j; if (u >= TU) continue;
+#pragma unroll
+      for (int m = 0; m < NM; m++) {
+        const uint4* Q = ptr<const uint4>(m ? pc.a[2] : pc.a[0]); const uint16_t* H = ptr<const uint16_t>(m ? pc.a[3] : pc.a[1]);
+#pragma unroll
+        for (int rt = 0; rt < RT; rt++)
+#pragma unroll
+          for (int h = 0; h < 2; h++) { w[b][j][m][rt][h] = __ldg(Q + (size_t)rr_[rt][h] * TU + u); dw[b][j][m][rt][h] = __ldg(H + (size_t)rr_[rt][h] * TU + u); }
+      }
+    }
+  };
+  __shared__ __align__(16) uint2 sx[4][NB][JM * 4][8][4];  // [warp][buffer][chunk of the lane's units][column][q]
+  __shared__ __align__(16) float4 sd[4][NB][JM * 4][4];     // [warp][buffer][chunk][q]: 2 xd (columns 2q, 2q+1), xs pairs
+  __shared__ float part[3][16 * RT][8][NM];  // warps 1..3's subtree sums [row][column]
+  float* O = ptr<float>(pc.a[6]);
+  uint32_t cg = 0;
+  auto loadx = [&](int b, int l) {  // cp.async: per chunk 256 B of x + 64 B of scales
+    for (int e = lane; e < JM * 4 * 20; e += 32) {
+      const int ch = e / 20, k = e % 20, u = l + 32 * (ch / 4); if (u >= TU) continue;
+      const size_t gch = (size_t)cg * NCH + u * 4 + ch % 4;
+      if (k < 16) cp16((uint8_t*)&sx[warp][b][ch][0][0] + 16 * k, ptr<const uint8_t>(pc.a[4]) + gch * 256 + 16 * k);
+      else cp16((uint8_t*)&sd[warp][b][ch][0] + 16 * (k - 16), ptr<const uint8_t>(pc.a[5]) + gch * 64 + 16 * (k - 16));
+    }
+    asm volatile("cp.async.commit_group;");
+  };
+  pdl_wait();
+#pragma unroll 1
+  for (uint32_t c0 = 0; c0 < ncol; c0 += 8, cg++) {
+    const uint32_t nc = min(8u, ncol - c0);
+    float st[3][NM][RT][4];  // butterfly stack within the warp's 8 lanes
+    if (c0) __syncthreads();  // part[] of the previous group is read
+    loadw(0, brev5(8 * warp)); loadx(0, brev5(8 * warp));
+#pragma unroll
+    for (int ii = 0; ii < 8; ii++) {
+      const int i = 8 * warp + ii, l = brev5(i), b = ii & 1, xb = NB == 2 ? b : 0;
+      if (ii + 1 < 8) loadw(b ^ 1, brev5(i + 1));
+      if (NB == 2 && ii + 1 < 8) { loadx(xb ^ 1, brev5(i + 1)); asm volatile("cp.async.wait_group 1;"); } else asm volatile("cp.async.wait_group 0;");
+      __syncwarp();
+      float P[NM][RT][4];  // this lane's sum over its units, j ascending, from 0 (as k_mv's acc)
+#pragma unroll
+      for (int m = 0; m < NM; m++) for (int rt = 0; rt < RT; rt++) for (int e = 0; e < 4; e++) P[m][rt][e] = 0.f;
+#pragma unroll
+      for (int j = 0; j < JM; j++) {
+        if (l + 32 * j >= TU) continue;
+        float t[NM][RT][4];
+#pragma unroll
+        for (int m = 0; m < NM; m++) for (int rt = 0; rt < RT; rt++) for (int e = 0; e < 4; e++) t[m][rt][e] = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const int ch = j * 4 + c;
+          const uint2 bx = sx[warp][xb][ch][g][q]; const uint32_t bf[2] = {bx.x, bx.y};
+          const float4 ds = sd[warp][xb][ch][q];
+#pragma unroll
+          for (int m = 0; m < NM; m++)
+#pragma unroll
+          for (int rt = 0; rt < RT; rt++) {
+            const uint32_t ya = (wd(w[b][j][m][rt][0], c) >> (8 * q)) & 0xFF, yb = (wd(w[b][j][m][rt][1], c) >> (8 * q)) & 0xFF;
+            const uint32_t af[4] = {spread4(ya & 15), spread4(yb & 15), spread4(ya >> 4), spread4(yb >> 4)};
+            int cc[4] = {0, 0, 0, 0}; mma32(cc, af, bf);
+            float* tt = t[m][rt];
+            tt[0] = __fadd_rn(tt[0], __fsub_rn(__fmul_rn(ds.x, (float)cc[0]), ds.z)); tt[1] = __fadd_rn(tt[1], __fsub_rn(__fmul_rn(ds.y, (float)cc[1]), ds.w));
+            tt[2] = __fadd_rn(tt[2], __fsub_rn(__fmul_rn(ds.x, (float)cc[2]), ds.z)); tt[3] = __fadd_rn(tt[3], __fsub_rn(__fmul_rn(ds.y, (float)cc[3]), ds.w));
+          }
+        }
+#pragma unroll
+        for (int m = 0; m < NM; m++)
+#pragma unroll
+        for (int rt = 0; rt < RT; rt++) {
+          const float da = h2f(dw[b][j][m][rt][0]), db = h2f(dw[b][j][m][rt][1]);
+          float* pp = P[m][rt]; const float* tt = t[m][rt];
+          pp[0] = __fadd_rn(pp[0], __fmul_rn(da, tt[0])); pp[1] = __fadd_rn(pp[1], __fmul_rn(da, tt[1]));
+          pp[2] = __fadd_rn(pp[2], __fmul_rn(db, tt[2])); pp[3] = __fadd_rn(pp[3], __fmul_rn(db, tt[3]));
+        }
+      }
+      if (NB == 1 && ii + 1 < 8) { __syncwarp(); loadx(0, brev5(i + 1)); }  // single buffer: the next lane's x after this one's math
+      int lv = 0;  // push P: merge with finished subtrees (binary counter on ii), left = earlier lanes
+#pragma unroll
+      for (int k = 0; k < 3; k++) {
+        if (((ii >> k) & 1) == 0) break;
+#pragma unroll
+        for (int m = 0; m < NM; m++) for (int rt = 0; rt < RT; rt++) for (int e = 0; e < 4; e++) P[m][rt][e] = __fadd_rn(st[k][m][rt][e], P[m][rt][e]);
+        lv = k + 1;
+      }
+      if (lv < 3) {
+#pragma unroll
+        for (int m = 0; m < NM; m++) for (int rt = 0; rt < RT; rt++) for (int e = 0; e < 4; e++) st[lv][m][rt][e] = P[m][rt][e];
+      } else if (warp) {
+#pragma unroll
+        for (int m = 0; m < NM; m++) for (int rt = 0; rt < RT; rt++) for (int e = 0; e < 4; e++) part[warp - 1][16 * rt + g + (e >> 1) * 8][2 * q + (e & 1)][m] = P[m][rt][e];
+      } else {
+#pragma unroll
+        for (int m = 0; m < NM; m++) for (int rt = 0; rt < RT; rt++) for (int e = 0; e < 4; e++) st[0][m][rt][e] = P[m][rt][e];  // warp 0's subtree, kept
+      }
+      if (NB == 2) __syncwarp();  // this buffer is refilled two lanes later
+    }
+    __syncthreads();
+    if (warp == 0)
+#pragma unroll
+      for (int rt = 0; rt < RT; rt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const uint32_t rr = 16 * rt + g + (e >> 1) * 8, cl = 2 * q + (e & 1), row = r0 + rr;
+        if (row >= rows || cl >= nc) continue;
+        float v[NM];
+#pragma unroll
+        for (int m = 0; m < NM; m++) v[m] = __fadd_rn(__fadd_rn(st[0][m][rt][e], part[0][rr][cl][m]), __fadd_rn(part[1][rr][cl][m], part[2][rr][cl][m]));
+        float y = v[0];
+        if (MODE == 2) y = y / (1.f + expf(-y)) * v[NM - 1];
+        float* o = O + (size_t)(c0 + cl) * ldo + row; *o = MODE == 1 ? *o + y : y;
+      }
+  }
+}
+
 template <int TY, bool ADD>
 __global__ void __launch_bounds__(256, GMINB) k_gemm(PC pc) {
   pdl_trigger(); pdl_wait();
@@ -1577,9 +1742,6 @@ template <int BN> __host__ __device__ constexpr int q4stage() { return GBM * Q4S
 // exact int -> float for |c| < 2^22 at full rate (I2F is quarter rate): the bits of 1.5 * 2^23 + c, minus 1.5 * 2^23
 __device__ __forceinline__ uint32_t q4m8(uint32_t w, int k) { return ((((w >> (4 * k)) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u; }  // nibbles k of 4 bytes - 8
 __device__ __forceinline__ float i2f_small(int c) { return __int_as_float(0x4B400000 + c) - 12582912.f; }
-__device__ __forceinline__ void cp16(void* smem, const void* g) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t)__cvta_generic_to_shared(smem)), "l"(g));
-}
 // GEMM epilogue: the block's tile to O (add: O +=). An add loads all its old values first: written as one read-modify-
 // write per element, the loads waited for the previous store (possible aliasing): one memory latency per element.
 // r0 / t0: this thread's first row / token (rows + 16 mt + 8 (e >> 1), tokens + 8 nt + (e & 1)).

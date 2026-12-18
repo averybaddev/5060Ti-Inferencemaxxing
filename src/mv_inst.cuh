@@ -40,7 +40,17 @@ template <int MODE> static Kern mvb_one(uint32_t K) {
 Kern MV_FN(int mode, uint32_t K, uint32_t W, bool mc) {  // mc: the multi-column form (exact passes)
   if constexpr (MV_TY != GGML_Q1_0) { if (mc) { fprintf(stderr, "multi-column matvec: Q1_0 only\n"); exit(1); } }
   else if (mc) {
-    if (mode == 3) { if constexpr (MV_TY == GGML_Q4_0) return mv_one<3, true>(K, W); else { fprintf(stderr, "gelu dual matvec: Q4_0 only\n"); exit(1); } }
+    if (mode == 3) { fprintf(stderr, "gelu dual matvec: Q4_0 only\n"); exit(1); }
+    if (!getenv("OURS_MVX0")) {  // tensor-core exact form (k_mvx_q1); OURS_MVX0=1: k_mv once per column
+      Kern k{}; k.block = dim3(128); k.wpb = 1; k.rpw = 16 * mvx_rt(mode, K);  // a block = 16 / 32 rows (4 warps split the lanes)
+      switch (K) {
+#define X(KK) case KK: k.f = mode == 0 ? (const void*)k_mvx_q1<0, KK> : mode == 1 ? (const void*)k_mvx_q1<1, KK> : (const void*)k_mvx_q1<2, KK>; break;
+        KLIST
+#undef X
+        default: fprintf(stderr, "no exact Q1_0 matvec for K = %u\n", K); exit(1);
+      }
+      return k;
+    }
     return mode == 0 ? mv_one<0, true>(K, W) : mode == 1 ? mv_one<1, true>(K, W) : mv_one<2, true>(K, W);
   }
   if (mode == 3) { if constexpr (MV_TY == GGML_Q4_0) return mv_one<3>(K, W); else { fprintf(stderr, "gelu dual matvec: Q4_0 only\n"); exit(1); } }

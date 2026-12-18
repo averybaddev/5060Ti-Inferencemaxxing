@@ -480,6 +480,7 @@ struct Engine {
       if (ap && !getenv("OURS_PF_DECATT")) { reg("attn_prefill", ap, 32 * G, k16 ? attn_smem<256, 16>() : attn_smem<256, 32>()); pfrows = 16; }
     }
     reg("argmax", (const void*)k_argmax, 1024); reg("setw", (const void*)k_setw, 32); reg("quant", (const void*)k_quant, 256); reg("quant_rows", (const void*)k_quant_rows, 256);
+    if (!getenv("OURS_MVX0")) reg("xperm", (const void*)k_xperm, 256);  // exact Q1_0 matvec input
   }
   void pipelines_gemma() {
     auto use = [&](const Mat& m) { std::string k = key(m.type, m.K, 0); if (P.count(k)) return; P[k] = mv_table(m.type, 0, m.K, 8); P["b" + k] = mvb_table(m.type, 0, m.K, false); P["x" + k] = mvb_table(m.type, 0, m.K, true); if (m.type == GGML_Q1_0) P["c" + k] = mv_table(m.type, 0, m.K, 8, true); };
@@ -535,7 +536,7 @@ struct Engine {
 
   // ---- Prefill: the prompt in micro-batches of up to UB tokens, tensor-core GEMMs ----
   static constexpr uint32_t UB = 512, VMAX = 64, LOGROWS = 64;  // VMAX: attention rows per launch (partials buffer)
-  uint8_t* pf = nullptr; uint64_t PGLU = 0, PB = 0; bool glu = false; uint64_t PX, PQ8, PD8, PS16, PS32, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
+  uint8_t* pf = nullptr; uint64_t PGLU = 0, PB = 0, PXP = 0, PXS = 0; bool glu = false; uint64_t PX, PQ8, PD8, PS16, PS32, PQ, PK, PV, PATT, PG, PU, PLOG; float* pfl = nullptr;
   static constexpr size_t GSMEM = (size_t)(GBM + GBN) * GRS + (GBM * 8 + GBN * 8) * 4;
   void pf_init() {
     if (pf) return;
@@ -545,10 +546,11 @@ struct Engine {
     sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * NKV * HD * 4); sz((size_t)UB * std::max(NH * HD, VD) * 4); sz((size_t)UB * FC * 4); sz((size_t)UB * FC * 4); sz((size_t)LOGROWS * NV * 4); sz((size_t)UB * Kmax / 32 * 4);
     sz((size_t)UB * F + (size_t)UB * F / 32 * 8);  // fused gate/up output: x8, xd, x32 for the down GEMM
     sz((size_t)UB * 2 * NVH * 4);  // DeltaNet beta | alpha
-    if (gemma) { sz((size_t)UB * NL * PLD * 4); sz((size_t)UB * NL * PLD * 4); sz((size_t)UB * D * 4); sz((size_t)UB * PLD * 4); }  // PPLR, PPLE, PT, PGT
+    sz((size_t)VT * Kmax); sz((size_t)VT * Kmax / 4);  // exact Q1_0 matvec: permuted x (k_xperm), its scales
+    if (gemma) { sz((size_t)UB * NL * PLD * 4); sz((size_t)UB * NL * PLD * 4); sz((size_t)UB * D * 4); sz((size_t)UB * PLD * 4); }  // PPLR, PPLE, PT, PGT (o[16..19])
     CK(cudaMalloc(&pf, n)); uint64_t b = (uint64_t)pf;
-    if (gemma) { PPLR = b + o[14]; PPLE = b + o[15]; PT = b + o[16]; PGT = b + o[17]; }
-    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11]; PGLU = b + o[12]; PB = b + o[13];
+    if (gemma) { PPLR = b + o[16]; PPLE = b + o[17]; PT = b + o[18]; PGT = b + o[19]; }
+    PX = b + o[0]; PQ8 = b + o[1]; PD8 = b + o[2]; PS16 = b + o[3]; PQ = b + o[4]; PK = b + o[5]; PV = b + o[6]; PATT = b + o[7]; PG = b + o[8]; PU = b + o[9]; PLOG = b + o[10]; PS32 = b + o[11]; PGLU = b + o[12]; PB = b + o[13]; PXP = b + o[14]; PXS = b + o[15];
     CK(cudaHostAlloc(&pfl, (size_t)LOGROWS * NV * 4, 0));
     auto gp = [&](const Mat& m) {
       for (int add = 0; add < 2; add++) {
@@ -715,6 +717,13 @@ struct Engine {
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
     if (q6 && m2) pc.u1 = m2->a0 - m.a0;  // back to back (checked by mv())
     pc.a[4] = PQ8; pc.a[5] = PD8; pc.a[8] = PS16; pc.a[6] = out; pc.u0 = m.rows; pc.u2 = T; pc.u3 = m.rows;
+    if (m.type == GGML_Q1_0 && P.count("xperm")) {  // k_mvx_q1: x permuted once per input (other kernels may have rewritten PQ8)
+      if (xp_dirty || xp_K != m.K || xp_T != T) {
+        PC x{}; x.a[0] = PXP; x.a[1] = PXS; x.a[4] = PQ8; x.a[5] = PD8; x.a[8] = PS16; x.u0 = m.K; x.u1 = T;
+        dispatch("xperm", (m.K / 32 + 31) / 32, x, (T + 7) / 8); xp_dirty = false; xp_K = m.K; xp_T = T;
+      }
+      pc.a[4] = PXP; pc.a[5] = PXS;
+    }
     const std::string k = "c" + key(m.type, m.K, mode); const Kern& kk = P[k];
     dispatch(k, ((m.rows + kk.rpw - 1) / kk.rpw + kk.wpb - 1) / kk.wpb, pc);
   }
@@ -1115,8 +1124,10 @@ struct Engine {
 
   bool pdl = !getenv("OURS_NO_PDL");
   std::string skip = getenv("OURS_SKIP") ? "," + std::string(getenv("OURS_SKIP")) + "," : "";  // e.g. quant,attn_split (wrong output)
+  bool xp_dirty = true; uint32_t xp_K = 0, xp_T = 0;  // k_xperm's output is current for PQ8 (K, T) unless another kernel ran
   void dispatch(const std::string& n, uint32_t groups, PC pc, uint32_t gy = 1, uint32_t gz = 1) {
     auto it = P.find(n); if (it == P.end()) die(("no kernel " + n).c_str());
+    if (n[0] != 'c' && n != "xperm") xp_dirty = true;
     for (size_t a = 1, b; a < skip.size() && (b = skip.find(',', a)) != std::string::npos; a = b + 1)  // timing experiments only
       if (b > a && n.compare(0, b - a, skip, a, b - a) == 0) return;
     const Kern& k = it->second; pc.a[7] = state_a;
@@ -1940,7 +1951,9 @@ int main(int argc, char** argv) {
     const uint32_t only = argc > 4 ? atoi(argv[4]) : 0;  // ours vbench <model> <ctx> [T]: just this token count
     for (uint32_t T = only ? only : 1; T <= (only ? only : Engine::VT); T++) {
       std::vector<double> ts;
+      e.exact = getenv("OURS_EXACT");  // OURS_EXACT=1: the exact verify form (greedy generation's)
       for (int r = 0; r < 12; r++) { double t = now(); if (T == 1) e.feed(toks[np], np); else e.verify(&toks[np], T, np); ts.push_back(now() - t); }
+      e.exact = false;
       std::sort(ts.begin(), ts.end());
       printf("T=%u  %.2f ms\n", T, ts[ts.size() / 2] * 1e3);
     }
