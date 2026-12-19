@@ -799,7 +799,6 @@ struct Engine {
     memcpy(rtb, rows.data(), T * 12);
     CK(cudaMemcpyAsync(ptd, rtb, T * 12, cudaMemcpyHostToDevice, stream));
     if (trace) { exact = ex; issue_multi(T); exact = false; } else CK(cudaGraphLaunch(mgexec[ex][T], stream));
-    for (uint32_t t = 0; t < T; t++)
     // a slot's rows are consecutive (its token, then its drafts): logits rows and hidden rows per slot
     for (uint32_t t = 0, n; t < T; t += n) {
       const uint32_t s = rows[3 * t + 2]; n = 1; while (t + n < T && rows[3 * (t + n) + 2] == s) n++;

@@ -153,6 +153,7 @@ static __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
     sc = rsqrtf(t / K + pc.f0);
   }
   int8_t* x8 = ptr<int8_t>(pc.a[0]) + (size_t)y * K; float* xd = ptr<float>(pc.a[1]) + (size_t)y * (K / 32); float* xs = ptr<float>(pc.a[2]) + (size_t)y * (K / 16);
+  float* x32 = pc.a[3] ? ptr<float>(pc.a[3]) + (size_t)y * (K / 32) : nullptr;
   for (uint32_t g0 = warp; g0 < K / 32; g0 += 8 * 8) {
     float v[8];
 #pragma unroll
@@ -167,12 +168,7 @@ static __global__ void __launch_bounds__(256) k_quant_rows(PC pc) {
 #pragma unroll
       for (int j = 0; j < 8; j++) { uint32_t g = g0 + 8 * j; if (g < K / 32) ptr<float>(pc.a[8])[(size_t)y * K + g * 32 + lane] = v[j]; }
 #pragma unroll
-    for (int j = 0; j < 8; j++) { uint32_t g = g0 + 8 * j; if (g < K / 32) quant32(v[j], lane, x8, xd, xs, g * 32 + lane); }
-  }
-  if (pc.a[3]) {  // scale * sum per 32 (the GEMM's Q4_K min term) from the per-16 sums just written
-    __syncthreads();
-    float* x32 = ptr<float>(pc.a[3]) + (size_t)y * (K / 32);
-    for (uint32_t j = threadIdx.x; j < K / 32; j += 256) x32[j] = xs[2 * j] + xs[2 * j + 1];
+    for (int j = 0; j < 8; j++) { uint32_t g = g0 + 8 * j; if (g < K / 32) quant32(v[j], lane, x8, xd, xs, g * 32 + lane, x32); }
   }
 }
 

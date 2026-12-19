@@ -161,13 +161,13 @@ struct Vocab {
     return msgs;
   }
   static std::vector<unsigned char> b64(const std::string& s) {
-    static int8_t t[256]; static bool init = false;
-    if (!init) { memset(t, -1, sizeof t); const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; i++) t[(unsigned char)a[i]] = i; t['-'] = 62; t['_'] = 63; init = true; }
+    struct Tab { int8_t v[256]; Tab() { memset(v, -1, sizeof v); const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; i++) v[(unsigned char)a[i]] = i; v['-'] = 62; v['_'] = 63; } };
+    static const Tab t;
     std::vector<unsigned char> out; uint32_t acc = 0; int bits = 0;
     for (unsigned char c : s) {
       if (c == '=' ) break;
-      if (t[c] < 0) { if (isspace(c)) continue; return {}; }
-      acc = (acc << 6) | t[c]; bits += 6;
+      if (t.v[c] < 0) { if (isspace(c)) continue; return {}; }
+      acc = (acc << 6) | t.v[c]; bits += 6;
       if (bits >= 8) { bits -= 8; out.push_back((acc >> bits) & 0xFF); }
     }
     return out;
@@ -404,7 +404,7 @@ static int serve(Engine& e, int argc, char** argv) {
     const uint32_t top_k_u = top_k > 0 ? top_k : 0; const uint64_t seed = sd >= 0 ? (uint64_t)sd : (uint64_t)std::random_device{}();
     std::vector<std::string> stops;
     if (body.contains("stop")) {
-      if (body["stop"].is_string()) stops.push_back(body["stop"]);
+      if (body["stop"].is_string() && !body["stop"].get<std::string>().empty()) stops.push_back(body["stop"]);
       else if (body["stop"].is_array()) for (auto& x : body["stop"]) if (x.is_string() && !x.get<std::string>().empty()) stops.push_back(x);
     }
     if (sess) for (auto& x : sess->additional_stops()) if (!x.empty()) stops.push_back(x);
