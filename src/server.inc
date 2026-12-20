@@ -28,6 +28,7 @@
 #include "mtmd-helper.h"
 #undef die  // common.h's macro would shadow the engine's die()
 #include <mutex>
+#include <fstream>
 #include <csignal>
 #include <thread>
 #include <sys/socket.h>
@@ -54,13 +55,13 @@ using json = nlohmann::json;
 
 struct Vocab {
   llama_model* m = nullptr; const llama_vocab* v = nullptr; std::string tmpl;
-  explicit Vocab(const char* path) {
+  explicit Vocab(const char* path, const std::string& tmpl_override = "") {
     llama_backend_init();
     llama_model_params p = llama_model_default_params(); p.vocab_only = true;
     m = llama_model_load_from_file(path, p); if (!m) die("tokenizer: cannot load vocabulary");
     v = llama_model_get_vocab(m);
-    const char* t = llama_model_chat_template(m, nullptr); tmpl = t ? t : "chatml";
-    tmpls = common_chat_templates_init(m, "");  // once, here: request threads only read it
+    const char* t = llama_model_chat_template(m, nullptr); tmpl = !tmpl_override.empty() ? tmpl_override : (t ? t : "chatml");
+    tmpls = common_chat_templates_init(m, tmpl_override);  // once, here: request threads only read it
   }
   std::vector<int32_t> tokenize(const std::string& s, bool add_special = true, bool parse_special = true) {
     int n = -llama_tokenize(v, s.data(), s.size(), nullptr, 0, add_special, parse_special);
@@ -245,7 +246,7 @@ static size_t utf8_whole(const std::string& s) {
 static const std::string ctx_full = R"({"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}})";
 
 static int serve(Engine& e, int argc, char** argv) {
-  std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek", mmproj; int port = 8090; int spec = -1, mm_threads = 6, img_min = -1, img_max = -1; long long cache_ram = 8192;  // 6: llama-server's default (physical cores)
+  std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek", mmproj, chat_tmpl_file; int port = 8090; int spec = -1, mm_threads = 6, img_min = -1, img_max = -1; long long cache_ram = 8192;  // 6: llama-server's default (physical cores)
   double d_temp = 0.8, d_top_p = 0.95, d_min_p = 0.05; int d_top_k = 40; long long d_seed = -1;  // llama-server's defaults
   // as llama-server: the model's own recommendations (GGUF general.sampling.*) replace those defaults; the command line wins
   auto meta = [&](const char* k, double& v) { auto it = e.g.num.find(std::string("general.sampling.") + k); if (it != e.g.num.end()) v = it->second; };
@@ -261,12 +262,19 @@ static int serve(Engine& e, int argc, char** argv) {
     else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());
     else if (k == "--top-k") d_top_k = atoi(v.c_str()); else if (k == "--min-p") d_min_p = atof(v.c_str()); else if (k == "--seed") d_seed = atoll(v.c_str());
     else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none" && v != "auto") die("--reasoning-format: deepseek, auto or none"); }
+    else if (k == "--chat-template-file") chat_tmpl_file = v;
     else die(("unknown option " + k).c_str());
   }
   if (spec < 0) spec = draft.empty() ? 1 : 3;  // default: n-gram drafts, plus the draft model when one is given
   if (spec >= 2 && draft.empty()) die("--spec 2/3 need --draft");
   if (!draft.empty() && e.NSLOT > 1) die("--draft needs --parallel 1");
-  Vocab vocab(argv[2]);
+  std::string tmpl_override;
+  if (!chat_tmpl_file.empty()) {
+    std::ifstream tf(chat_tmpl_file);
+    if (!tf) die(("cannot open --chat-template-file " + chat_tmpl_file).c_str());
+    tmpl_override.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+  }
+  Vocab vocab(argv[2], tmpl_override);
   if (!mmproj.empty()) {
     if (!e.gemma) die("--mmproj: image input is implemented for Gemma 4 only");
     if (!draft.empty()) die("--mmproj: not with --draft (the draft model cannot read image rows)");
