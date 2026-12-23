@@ -1253,6 +1253,13 @@ struct Sampler {
   float temp = 0, top_p = 1, min_p = 0; uint32_t top_k = 0; std::mt19937_64 rng;
   std::vector<std::pair<double, int32_t>> cand;  // (probability, token) of the kept set, highest first
   Sampler(float t, float p, uint32_t k, uint64_t seed, float mp = 0) : temp(t), top_p(p), min_p(mp), top_k(k), rng(seed) {}
+  // custom (server: a grammar / response_format): picks every token from the step's logits (temperature 0 too); the
+  // generation then runs without drafts (each token is the pick of one decode step's logits)
+  std::function<int32_t(Sampler&, const float*, uint32_t)> custom;
+  int32_t pick(const float* lo, uint32_t nv) {  // without custom constraints: temperature 0 = argmax, else dist + draw
+    if (temp <= 0) { uint32_t b = 0; for (uint32_t v = 1; v < nv; v++) if (lo[v] > lo[b]) b = v; return (int32_t)b; }
+    dist(lo, nv); return draw();
+  }
   void dist(const float* lo, uint32_t nv) {
     cand.clear(); float mx = -1e30f;
     for (uint32_t v = 0; v < nv; v++) mx = std::max(mx, lo[v]);
@@ -1658,7 +1665,8 @@ struct Generator {
       S->excl(slot, [&] { e.cur_slot = slot; if (S->reserve(slot, Engine::VT + 1)) calibrate(prompt[0], 0); });
       c = 0; st.cached = 0; kvn = 0; ckpos = 0;
     }
-    auto draw = [&](const float* lo) { sp->dist(lo, e.NV); return sp->draw(); };
+    auto draw = [&](const float* lo) { if (sp->custom) return sp->custom(*sp, lo, e.NV); sp->dist(lo, e.NV); return sp->draw(); };
+    const bool nodraft = sp && sp->custom;  // a constrained generation: every token through the custom pick
     // The prompt in pieces, one GPU job (prompts are taken in arrival order); other slots' decode steps run between pieces.
     // Pieces are cut at the checkpoint (np - CKBACK), which is saved inside the job. Pool full: wait for others to end.
     const uint32_t cp = e.hybrid && np > CKBACK ? np - CKBACK : 0;
@@ -1729,11 +1737,12 @@ struct Generator {
       // sampled rows of a shared pass: each draft row's logits come back to the host (~NV * 4 bytes over PCIe)
       const double lcopy = shared && sp ? e.NV * 4.0 / 12e9 : 0;
       double rn = 0, rd = 0; uint32_t kn = 0, kd = 0;
-      if ((alone || shared) && (spec == 1 || spec == 3)) { src = lookup(d, avail); if (src) { kn = pick(src, std::min<uint32_t>(d.size(), avail), lcopy, &rn, vc); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
-      if (alone && dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd, vc); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
+      if (nodraft) avail = 0;
+      if (avail && (alone || shared) && (spec == 1 || spec == 3)) { src = lookup(d, avail); if (src) { kn = pick(src, std::min<uint32_t>(d.size(), avail), lcopy, &rn, vc); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
+      if (avail && alone && dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd, vc); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
       // MTP: needs the target's hidden row of this token (its last pass ran this slot)
       double rm = 0; uint32_t km = 0;
-      if ((alone || shared) && e.mt.on && e.hrow[slot] >= 0) {
+      if (avail && (alone || shared) && e.mt.on && e.hrow[slot] >= 0) {
         km = pick(5, std::min(avail, mmax), (mcost ? mcost : 0.08 * (cost[1] ? cost[1] : 0.02)) + lcopy, &rm, vc); if (!km) alpha[5] += (0.6 - alpha[5]) * 0.03;
       }
       if (src && (!kd || rn >= rd) && (!km || rn >= rm)) d.resize(kn);

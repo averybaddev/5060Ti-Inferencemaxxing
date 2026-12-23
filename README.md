@@ -63,7 +63,7 @@ build/ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--paralle
 ```
 `GET /health`, `/props`, `/v1/models`, `POST /v1/chat/completions`, `/v1/completions` (text or token ids), llama-server's
 native `/completion` (stream or not, `stream_options.include_usage`, `stop`, `max_tokens` / `n_predict`, `temperature` /
-`top_p` / `top_k` / `min_p` / `seed` (defaults from the GGUF's `general.sampling.*`), `cache_prompt`, `ignore_eos`;
+`top_p` / `top_k` / `min_p` / `seed` (defaults from the GGUF's `general.sampling.*`), `cache_prompt`, `ignore_eos`, `response_format` (`json_object` / `json_schema`), `json_schema` and `grammar` (chat: llama.cpp's grammar for the answer, the thinking block left free; such a request runs without drafts; an unusable schema: 400; `/props` lists `response_format`);
 usage + llama-server-style `timings` incl. `cache_n`), `/tokenize`, `/detokenize`. Chat prompts are tokenized as
 llama-server does (one string, special tokens parsed).
 `--parallel N` (as llama-server `-np N -kvu`): N generations at once. The KV cache is one pool of `OURS_CTX * N`
@@ -102,7 +102,7 @@ sampled form), `OURS_NOSHARED=1` (no drafts in shared passes), `OURS_SCHEDDBG=1`
 `OURS_KSPLIT` (split-K parts for o/down, default 3), `OURS_GBN` (prefill GEMM token tile, 128), `OURS_GEMM1` (old GEMM),
 `OURS_NO_GLU` (separate gate/up GEMMs + row quantizer instead of the fused gate/up kernel), `OURS_NOCK=1` (no Qwen3.5
 prompt-cache checkpoints), `OURS_VMVH` (largest Qwen3.5 piece run as matvecs, 16), `OURS_MVB1=1` (older Q1_0 batched
-matvec), `OURS_MVX0=1` (exact Q1_0 passes: the decode matvec once per column), `OURS_PF_DECATT=1` (decode attention for prompts), `OURS_PF_DECATT_F=1` (Gemma head-dim-512 layers only), `OURS_Q40LB=1` (old Q4_0 prompt GEMM), `OURS_DEBUG_PROMPT=1` (server prints prompt token ids).
+matvec), `OURS_MVX0=1` (exact Q1_0 passes: the decode matvec once per column), `OURS_PF_DECATT=1` (decode attention for prompts), `OURS_PF_DECATT_F=1` (Gemma head-dim-512 layers only), `OURS_Q40LB=1` (old Q4_0 prompt GEMM), `OURS_DEBUG_PROMPT=1` (server prints prompt token ids), `OURS_DEBUG_GRAMMAR=1` (server prints each response_format grammar).
 
 ## Prototypes
 `proto/q4k_mv.cu` (Q4_K matvec with PDL), `proto/bandwidth.cu` (memory read peak).

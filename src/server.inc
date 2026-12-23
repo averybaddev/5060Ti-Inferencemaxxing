@@ -24,6 +24,8 @@
 #include <nlohmann/json.hpp>
 #include "llama.h"
 #include "chat.h"  // llama.cpp common: the model's Jinja chat template, rendered exactly as llama-server does
+#include "sampling.h"  // its grammar pieces (response_format / json_schema / grammar), applied by Constraint below
+#include "reasoning-budget.h"
 #include "mtmd.h"  // llama.cpp's multimodal library: image -> the model's input embedding rows (vision encoder, on the CPU)
 #include "mtmd-helper.h"
 #undef die  // common.h's macro would shadow the engine's die()
@@ -79,10 +81,26 @@ struct Vocab {
   // assistant tool_calls), tools / tool_choice / parallel_tool_calls, chat_template_kwargs (each key to the template;
   // enable_thinking bool), reasoning_effort (checked against the template's levels, "none" = no thinking). Returns the
   // prompt tokens; sess parses the reply. Throws on bad input.
-  std::vector<int32_t> chat(const json& body, common_reasoning_format rf, std::shared_ptr<common_chat_session>& sess, std::vector<Media>& media) {
+  // fmt: set when the request constrains the answer (response_format json_object / json_schema, json_schema, grammar)
+  std::vector<int32_t> chat(const json& body, common_reasoning_format rf, std::shared_ptr<common_chat_session>& sess, std::vector<Media>& media, bool& fmt) {
     if (!tmpls) tmpls = common_chat_templates_init(m, "");
     const auto caps = common_chat_templates_get_caps(tmpls.get());
     common_chat_templates_inputs in; in.use_jinja = true; in.add_generation_prompt = true; in.enable_thinking = true; in.reasoning_format = rf;
+    {  // as llama-server (server-common.cpp): the chat handler turns the schema into a grammar for the answer part
+      json js = body.contains("json_schema") ? body["json_schema"] : json(); const std::string gr = body.value("grammar", std::string());
+      if (!js.is_null() && !gr.empty()) throw std::runtime_error("Cannot use both json_schema and grammar");
+      if (body.contains("response_format")) {
+        const json rfm = body["response_format"]; if (!rfm.is_object()) throw std::runtime_error("response_format must be an object");
+        const std::string ty = rfm.value("type", std::string());
+        if (ty == "json_object") { if (rfm.contains("schema") || js.empty()) js = rfm.value("schema", json::object()); }
+        else if (ty == "json_schema") js = rfm.contains("json_schema") ? rfm["json_schema"].value("schema", json::object()) : rfm.value("schema", json::object());
+        else if (!ty.empty() && ty != "text") throw std::runtime_error("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + ty);
+      }
+      if (js.is_object() && js.empty()) js["type"] = "object";  // an absent or empty schema means any object
+      if (!js.is_null() && !js.is_object() && !js.is_boolean()) throw std::runtime_error("the JSON schema must be an object");
+      in.json_schema = js.is_null() ? "" : js.dump(); in.grammar = gr;
+      fmt = !in.json_schema.empty() || !in.grammar.empty();
+    }
     if (!body.contains("messages") || !body["messages"].is_array()) throw std::runtime_error("messages must be an array");
     std::vector<std::vector<unsigned char>> files;
     in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(take_images(body["messages"], files).dump()));
@@ -230,6 +248,86 @@ struct Vocab {
   }
 };
 
+// response_format / json_schema / grammar: the chat session's grammar applied as llama.cpp's common_sampler applies it
+// (lazy triggers, the generation prompt fed first, a thinking block left free while the reasoning tracker says it is
+// open), on our logits: the plain pick is checked against the grammar; only a rejected pick filters the whole vocabulary
+// and is picked again. One per request (its own grammar state).
+struct Constraint {
+  llama_sampler *grmr = nullptr, *rb = nullptr; bool lazy = false;
+  std::vector<llama_token_data> cand; std::vector<float> masked;
+  Constraint(const common_chat_session& s, const llama_vocab* v) {
+    common_params_sampling sp; s.apply_sampling(sp);
+    const std::string& g = common_grammar_value(sp.grammar);
+    if (g.empty()) throw std::runtime_error("the chat template gives no grammar for it");
+    lazy = sp.grammar_lazy;
+    std::vector<std::string> pats; std::vector<llama_token> toks;
+    for (const auto& t : sp.grammar_triggers) switch (t.type) {
+      case COMMON_GRAMMAR_TRIGGER_TYPE_WORD: pats.push_back(regex_escape(t.value)); break;
+      case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN: pats.push_back(t.value); break;
+      case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL: pats.push_back(t.value.empty() ? "^$" : (t.value.front() != '^' ? "^" : "") + t.value + (t.value.back() != '$' ? "$" : "")); break;
+      case COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN: toks.push_back(t.token); break;
+      default: throw std::runtime_error("unknown grammar trigger type");
+    }
+    std::vector<const char*> pc; for (auto& x : pats) pc.push_back(x.c_str());
+    grmr = lazy ? llama_sampler_init_grammar_lazy_patterns(v, g.c_str(), "root", pc.data(), pc.size(), toks.data(), toks.size())
+                : llama_sampler_init_grammar(v, g.c_str(), "root");
+    if (!grmr) throw std::runtime_error("cannot build a grammar from this schema / grammar");
+    std::vector<llama_token> pre;  // the generation prompt's tokens (the template already placed them)
+    if (!sp.generation_prompt.empty()) {
+      const auto tk = common_tokenize(v, sp.generation_prompt, false, true);
+      for (size_t i = 0; i < tk.size(); i++) {
+        const std::string piece = common_token_to_piece(v, tk[i], true);
+        if (i == 0 && !piece.empty() && std::isspace((unsigned char)piece[0]) && !std::isspace((unsigned char)sp.generation_prompt[0])) continue;
+        pre.push_back(tk[i]);
+      }
+    }
+    try { if (!lazy && common_grammar_needs_prefill(sp.grammar)) for (auto t : pre) llama_sampler_accept(grmr, t); }
+    catch (const std::exception& ex) { throw std::runtime_error(std::string("grammar vs the generation prompt: ") + ex.what()); }
+    if (getenv("OURS_DEBUG_GRAMMAR")) {
+      fprintf(stderr, "grammar: lazy %d, %zu triggers, prefill %zu tokens, generation prompt '%s', thinking '%s' / %zu ends\n%s\n", lazy, sp.grammar_triggers.size(), pre.size(), sp.generation_prompt.c_str(), s.thinking_start_tag().c_str(), s.thinking_end_tags().size(), g.c_str());
+      for (auto& t : sp.grammar_triggers) fprintf(stderr, "  trigger %d '%s' %d\n", (int)t.type, t.value.c_str(), t.token);
+    }
+    if (lazy && !s.thinking_end_tags().empty() && !s.thinking_start_tag().empty()) {  // as llama-server: the thinking block stays free
+      std::vector<llama_tokens> ends; for (auto& e2 : s.thinking_end_tags()) ends.push_back(common_tokenize(v, e2, false, true));
+      rb = common_reasoning_budget_init(v, {common_tokenize(v, s.thinking_start_tag(), false, true)}, ends, {}, INT_MAX);
+      for (auto t : pre) llama_sampler_accept(rb, t);
+    }
+  }
+  ~Constraint() { if (grmr) llama_sampler_free(grmr); if (rb) llama_sampler_free(rb); }
+  bool active() const {
+    if (!rb || !lazy) return true;
+    const auto st = common_reasoning_budget_get_state(rb); return st == REASONING_BUDGET_IDLE || st == REASONING_BUDGET_DONE;
+  }
+  void accept(llama_token t) {  // as common_sampler_accept
+    const bool ag = active();
+    try {
+      if (rb) {
+        llama_sampler_accept(rb, t);
+        if (!ag && common_reasoning_budget_get_state(rb) == REASONING_BUDGET_DONE)
+          if (const llama_tokens* es = common_reasoning_budget_get_end_match(rb)) for (auto x : *es) llama_sampler_accept(grmr, x);
+      }
+      if (ag) llama_sampler_accept(grmr, t);
+    } catch (...) {}  // an end token after a finished grammar: the generation stops there anyway
+  }
+  int32_t pick(Sampler& sp, const float* lo, uint32_t nv) {
+    int32_t t = sp.pick(lo, nv);
+    if (active()) {
+      llama_token_data one{t, 1.0f, 0.0f}; llama_token_data_array a1{&one, 1, -1, false};
+      llama_sampler_apply(grmr, &a1);
+      if (one.logit == -INFINITY) {  // rejected: the grammar over the whole vocabulary, then the pick again
+        cand.resize(nv); for (uint32_t i = 0; i < nv; i++) cand[i] = {(llama_token)i, lo[i], 0.0f};
+        llama_token_data_array a{cand.data(), nv, -1, false};
+        llama_sampler_apply(grmr, &a);
+        masked.assign(nv, -INFINITY); bool any = false;
+        for (size_t i = 0; i < a.size; i++) if (a.data[i].logit != -INFINITY) { masked[a.data[i].id] = lo[a.data[i].id]; any = true; }
+        if (any) t = sp.pick(masked.data(), nv);  // (none allowed cannot happen with a valid grammar: keep the plain pick)
+      }
+    }
+    accept(t);
+    return t;
+  }
+};
+
 // Length of the longest prefix of s that ends on a whole UTF-8 character (a token can end mid-character).
 static size_t utf8_whole(const std::string& s) {
   size_t n = s.size(), i = n;
@@ -356,7 +454,7 @@ static int serve(Engine& e, int argc, char** argv) {
     json j = {{"default_generation_settings", {{"n_ctx", e.maxctx}, {"params", {{"temperature", d_temp}, {"top_p", d_top_p}, {"top_k", d_top_k}, {"min_p", d_min_p}, {"seed", d_seed}}}}},
               {"total_slots", e.NSLOT}, {"model_alias", alias}, {"model_path", model_path},
               {"modalities", {{"vision", vocab.mctx != nullptr}, {"video", false}, {"audio", false}}},
-              {"chat_template", vocab.tmpl_source()}, {"build_info", "ours (5060Ti-Inferencemaxxing)"}, {"is_sleeping", false}};
+              {"chat_template", vocab.tmpl_source()}, {"build_info", "ours (5060Ti-Inferencemaxxing)"}, {"response_format", json::array({"json_object", "json_schema"})}, {"is_sleeping", false}};
     res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
   });
   srv.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
@@ -385,14 +483,22 @@ static int serve(Engine& e, int argc, char** argv) {
     auto fail = [&](int code, const std::string& msg) {
       res.status = code; res.set_content(json{{"error", {{"message", msg}, {"type", "invalid_request_error"}}}}.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     };
-    json body; std::vector<int32_t> prompt; std::shared_ptr<common_chat_session> sess; std::vector<Media> media;
+    json body; std::vector<int32_t> prompt; std::shared_ptr<common_chat_session> sess; std::vector<Media> media; bool fmt = false;
     try {
       body = json::parse(req.body);
-      if (chat) prompt = vocab.chat(body, common_reasoning_format_from_name(rformat), sess, media); else prompt = prompt_tokens(body.at("prompt"));
+      if (chat) prompt = vocab.chat(body, common_reasoning_format_from_name(rformat), sess, media, fmt);
+      else {
+        if (body.contains("response_format") || body.contains("json_schema") || body.contains("grammar")) throw std::runtime_error("response_format / json_schema / grammar: chat completions only");
+        prompt = prompt_tokens(body.at("prompt"));
+      }
     } catch (const std::exception& ex) { return fail(400, std::string("bad request: ") + ex.what()); }
     if (getenv("OURS_DEBUG_PROMPT")) { fprintf(stderr, "prompt (%zu):", prompt.size()); for (int32_t t : prompt) fprintf(stderr, " %d:%s", t, t >= 0 ? vocab.piece(t, true).c_str() : "<img>"); fprintf(stderr, "\n"); }
     uint32_t room = e.maxctx > prompt.size() + Engine::VT ? e.maxctx - prompt.size() - Engine::VT : 0;
     if (prompt.empty() || room == 0) return fail(400, "prompt is empty or does not fit the context (" + std::to_string(e.maxctx) + " tokens)");
+    std::shared_ptr<Constraint> con;  // the answer constrained to the request's JSON schema / grammar
+    if (fmt) {
+      try { con = std::make_shared<Constraint>(*sess, vocab.v); } catch (const std::exception& ex) { return fail(400, std::string("response_format: ") + ex.what()); }
+    }
     uint32_t maxt = room;
     try {
       json mt = body.contains("n_predict") ? body["n_predict"] : body.contains("max_completion_tokens") ? body["max_completion_tokens"] : body.value("max_tokens", json());  // llama-server's order
@@ -494,6 +600,7 @@ static int serve(Engine& e, int argc, char** argv) {
       std::exception_ptr eerr;
       auto emit = [&](int32_t t) { try { return emit0(t); } catch (...) { eerr = std::current_exception(); return false; } };
       Sampler smp(temp, top_p, top_k_u, seed, min_p);
+      if (con) smp.custom = [con](Sampler& s, const float* lo, uint32_t nv) { return con->pick(s, lo, nv); };
       {
         struct SlotGuard { Sched& S; uint32_t s; ~SlotGuard() { S.release(s); } } g{S, S.acquire(prompt)};  // waits for a free slot
         cur = gens[g.s].get(); uint32_t shown = UINT32_MAX;
@@ -501,7 +608,7 @@ static int serve(Engine& e, int argc, char** argv) {
           const uint32_t d = cur->pdone; if (d == shown || !side) return; shown = d;
           (*side)(json{{"prompt_progress", {{"total", prompt.size()}, {"cache", cur->live.cached}, {"processed", d}, {"time_ms", (int64_t)((now() - cur->pt0) * 1e3)}}}});
         };
-        st = cur->generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr, reuse, cancel, side ? &poll : nullptr, &media);
+        st = cur->generate(prompt, maxt, emit, temp > 0 || con ? &smp : nullptr, reuse, cancel, side ? &poll : nullptr, &media);
       }
       if (eerr) std::rethrow_exception(eerr);
       if (st.oom || st.cancelled) return;
